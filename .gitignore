@@ -1,0 +1,22 @@
+# Build artifacts
+gui/target/
+live-plugin/target/
+target/
+**/*.rs.bk
+
+# Packaged release archives & local staging binaries (uploaded to GitHub Releases instead)
+*.zip
+dist/
+release-files/BesoOptics.exe
+release-files/presets/live/*.asi
+release-files/presets/live/*.dll
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.vscode/
+.idea/

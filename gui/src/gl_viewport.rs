@@ -1,0 +1,1180 @@
+//! Native OpenGL 3.3 (`eframe::egui_glow` + `glow`) 2× Supersampled 3D Optical Viewport Renderer.
+//!
+//! Physical Depth & Optical Pipeline (rendered into a dedicated 1024×1024 RGBA8 + DEPTH24_STENCIL8 FBO):
+//! 1. **World Backdrop + 25m/50m Range Target** — perspective ray-casted in 3D space behind the optic.
+//! 2. **3D Procedural Optic Housing (`GL_DEPTH_TEST`)** — PBR-lite anodized aluminum/steel with dynamic
+//!    environment rim lighting (`Daylight`, `Sunset` warm pink/amber, `Night` cool blue, `Wall` neutral)
+//!    and real 3D inner barrel occlusion.
+//! 3. **Curved Glass Lens, Collimated Parallax Reticle & Off-Axis Eyebox Shadow** — depth-clipped to the
+//!    inner lens opening (zero square PNG bleed), true infinity-plane optical parallax as you orbit ±25°,
+//!    additive emissive reticle bloom, Fresnel curved-glass sheen, and shifting lunar scope shadow.
+//! 4. **Anti-Aliased Rounded Blit** — resolves the 2× supersampled FBO cleanly into `egui`'s viewport rect.
+
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use eframe::egui_glow;
+use eframe::glow::{self, HasContext as _};
+
+use crate::mesh3d::{generate_optic_3d, Optic3dKind, FLOATS_PER_VERT};
+use crate::viewport::Backdrop;
+
+const FBO_SIZE: i32 = 960; // ~2x supersampled for ~440px UI stage
+
+#[derive(Clone, Copy)]
+pub struct GlSceneParams {
+    pub kind: Optic3dKind,
+    pub backdrop: Backdrop,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub cam_zoom: f32,
+    /// Fraction of the inner lens diameter occupied by the full reticle UV (`[0..1]`), e.g. `1/3.0 = 0.3333`.
+    /// For 3D sniper scopes (`is_magnified_scope == true`), this is `1.0 / 0.70` so the `0.15..0.85` crop fills the lens 1:1.
+    pub reticle_lens_frac: f32,
+    pub reticle_tex_id: Option<egui::TextureId>,
+    pub is_holo_emissive: bool,
+    pub holo_brightness: f32,
+    pub clear_glass: bool,
+    pub show_target: bool,
+    pub target_scale: f32,
+    pub corner_radius_px: f32,
+}
+
+pub struct GlOpticRenderer {
+    inner: Mutex<Option<GpuResources>>,
+}
+
+struct GpuResources {
+    fbo: glow::Framebuffer,
+    color_tex: glow::Texture,
+    depth_rb: glow::Renderbuffer,
+
+    bg_prog: glow::Program,
+    mesh_prog: glow::Program,
+    lens_prog: glow::Program,
+    blit_prog: glow::Program,
+
+    empty_vao: glow::VertexArray,
+
+    cached_kind: Option<Optic3dKind>,
+    housing_vao: glow::VertexArray,
+    housing_vbo: glow::Buffer,
+    housing_vert_count: i32,
+
+    lens_vao: glow::VertexArray,
+    lens_vbo: glow::Buffer,
+    lens_vert_count: i32,
+
+    dummy_tex: glow::Texture,
+}
+
+impl GlOpticRenderer {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(None),
+        })
+    }
+
+    pub fn paint_callback(self: &Arc<Self>, rect: egui::Rect, params: GlSceneParams) -> egui::PaintCallback {
+        let renderer = Arc::clone(self);
+        egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                renderer.render_gl(info, painter, params);
+            })),
+        }
+    }
+
+    fn render_gl(&self, info: egui::PaintCallbackInfo, painter: &egui_glow::Painter, params: GlSceneParams) {
+        let gl = painter.gl();
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        unsafe {
+            // Save minimal egui OpenGL state so we leave egui_glow untouched
+            let mut prev_vp = [0i32; 4];
+            let mut prev_sc = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_vp);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut prev_sc);
+            let was_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            let was_depth = gl.is_enabled(glow::DEPTH_TEST);
+            let was_cull = gl.is_enabled(glow::CULL_FACE);
+            let was_blend = gl.is_enabled(glow::BLEND);
+
+            if guard.is_none() {
+                match init_gpu_resources(gl) {
+                    Ok(res) => *guard = Some(res),
+                    Err(_) => return,
+                }
+            }
+            let res = guard.as_mut().unwrap();
+            ensure_optic_uploaded(gl, res, params.kind);
+
+            // Compute camera & projection matrices
+            let (ap_rx, ap_ry, z_lens, _, eyebox_tightness, is_scope) = params.kind.optical_params();
+            // Choose base camera distance + vertical FOV so at yaw=0, pitch=0, zoom=1.0,
+            // the lens aperture spans the exact calibrated viewport fraction (`0.44`..`0.86`).
+            let desired_screen_frac = if is_scope { 0.86 } else { (ap_rx * 2.0).clamp(0.36, 0.52) };
+            let fov_y = 32.0_f32.to_radians();
+            let tan_half = (fov_y * 0.5).tan();
+            let base_eye_to_lens = ap_ry.max(ap_rx) / (desired_screen_frac * 0.5 * tan_half);
+            let orbit_dist = (base_eye_to_lens + z_lens) / params.cam_zoom.clamp(0.55, 2.8);
+
+            let (sy, cy) = params.yaw_rad.sin_cos();
+            let (sp, cp) = params.pitch_rad.sin_cos();
+            let cam_pos = [orbit_dist * cp * sy, orbit_dist * sp, orbit_dist * cp * cy];
+
+            let view = mat4_look_at(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let proj = mat4_perspective(fov_y, 1.0, 0.05, 80.0);
+            let view_proj = mat4_mul(proj, view);
+            let inv_view_proj = mat4_invert(view_proj).unwrap_or(MAT4_IDENTITY);
+
+            let env_code: i32 = match params.backdrop {
+                Backdrop::Concrete => 0,
+                Backdrop::Daylight => 1,
+                Backdrop::Sunset => 2,
+                Backdrop::Night => 3,
+            };
+
+            // ================================================================
+            // Render 3D scene into 2x supersampled offscreen FBO
+            // ================================================================
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.fbo));
+            gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.depth_mask(true);
+            gl.clear_color(0.043, 0.047, 0.062, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+
+            // PASS 1: 3D World Backdrop + Distant 25m/50m Target Silhouette
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(res.bg_prog));
+            set_mat4(gl, res.bg_prog, "u_inv_vp", &inv_view_proj);
+            set_vec3(gl, res.bg_prog, "u_cam_pos", cam_pos);
+            set_i32(gl, res.bg_prog, "u_env", env_code);
+            set_i32(gl, res.bg_prog, "u_show_target", if params.show_target { 1 } else { 0 });
+            set_f32(gl, res.bg_prog, "u_target_scale", params.target_scale);
+            gl.bind_vertex_array(Some(res.empty_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // PASS 2: 3D Procedural Optic Housing (depth-tested PBR-lite anodized metal)
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(true);
+            gl.use_program(Some(res.mesh_prog));
+            set_mat4(gl, res.mesh_prog, "u_vp", &view_proj);
+            set_vec3(gl, res.mesh_prog, "u_cam_pos", cam_pos);
+            set_i32(gl, res.mesh_prog, "u_env", env_code);
+            gl.bind_vertex_array(Some(res.housing_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, res.housing_vert_count);
+
+            // PASS 3: Inner Glass Lens, Collimated Parallax Reticle, Bloom & Eyebox Shadow
+            // Depth-tested against the 3D housing (front objective ring & inner barrel clip off-axis rays naturally!)
+            // Uses premultiplied light-transport blending (`ONE, ONE_MINUS_SRC_ALPHA`) so glass AR sheen and
+            // emissive laser/LED reticle bloom add pure light without dark gray alpha fringes!
+            gl.depth_func(glow::LEQUAL);
+            gl.depth_mask(false);
+            gl.enable(glow::BLEND);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
+            gl.use_program(Some(res.lens_prog));
+            set_mat4(gl, res.lens_prog, "u_vp", &view_proj);
+            set_vec3(gl, res.lens_prog, "u_cam_pos", cam_pos);
+            set_i32(gl, res.lens_prog, "u_env", env_code);
+            set_i32(gl, res.lens_prog, "u_is_holo", if params.is_holo_emissive { 1 } else { 0 });
+            set_i32(gl, res.lens_prog, "u_clear_glass", if params.clear_glass { 1 } else { 0 });
+            set_i32(gl, res.lens_prog, "u_is_scope", if is_scope { 1 } else { 0 });
+            set_f32(gl, res.lens_prog, "u_holo_gain", params.holo_brightness);
+            set_f32(gl, res.lens_prog, "u_eyebox_k", eyebox_tightness);
+
+            // Collimated infinity angular half-width: at ADS (cam on +Z at base_eye_to_lens + z_lens),
+            // a ray through the edge of the reticle (`r = ap_ry * reticle_lens_frac`) has tangent:
+            // `tan_ret = (ap_ry * reticle_lens_frac) / base_eye_to_lens`.
+            let ret_world_half = (ap_ry.max(ap_rx) * params.reticle_lens_frac).max(0.02);
+            let ret_ang_tan = ret_world_half / base_eye_to_lens;
+            set_f32(gl, res.lens_prog, "u_ret_tan", ret_ang_tan);
+
+            let ret_gl_tex = params
+                .reticle_tex_id
+                .and_then(|id| painter.texture(id))
+                .unwrap_or(res.dummy_tex);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(ret_gl_tex));
+            set_i32(gl, res.lens_prog, "u_ret_tex", 0);
+
+            gl.bind_vertex_array(Some(res.lens_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, res.lens_vert_count);
+
+            // ================================================================
+            // PASS 4: Resolve supersampled FBO into egui's target framebuffer
+            // ================================================================
+            gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+            let vp = info.viewport_in_pixels();
+            let clip = info.clip_rect_in_pixels();
+            gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.enable(glow::BLEND);
+            gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
+
+            gl.use_program(Some(res.blit_prog));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(res.color_tex));
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            set_i32(gl, res.blit_prog, "u_fbo_tex", 0);
+            set_vec2(gl, res.blit_prog, "u_size_px", [vp.width_px as f32, vp.height_px as f32]);
+            set_f32(gl, res.blit_prog, "u_radius_px", params.corner_radius_px);
+            gl.bind_vertex_array(Some(res.empty_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+            // Restore egui OpenGL state cleanly
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            gl.scissor(prev_sc[0], prev_sc[1], prev_sc[2], prev_sc[3]);
+            if !was_scissor {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            if was_depth {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            if was_cull {
+                gl.enable(glow::CULL_FACE);
+            } else {
+                gl.disable(glow::CULL_FACE);
+            }
+            if was_blend {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+        }
+    }
+}
+
+unsafe fn init_gpu_resources(gl: &glow::Context) -> Result<GpuResources, String> {
+    let fbo = gl.create_framebuffer()?;
+    let color_tex = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(color_tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA8 as i32,
+        FBO_SIZE,
+        FBO_SIZE,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        glow::PixelUnpackData::Slice(None),
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+
+    let depth_rb = gl.create_renderbuffer()?;
+    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rb));
+    gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, FBO_SIZE, FBO_SIZE);
+
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::TEXTURE_2D,
+        Some(color_tex),
+        0,
+    );
+    gl.framebuffer_renderbuffer(
+        glow::FRAMEBUFFER,
+        glow::DEPTH_STENCIL_ATTACHMENT,
+        glow::RENDERBUFFER,
+        Some(depth_rb),
+    );
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+
+    let dummy_tex = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(dummy_tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA8 as i32,
+        1,
+        1,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0])),
+    );
+
+    let bg_prog = compile_program(gl, FULLSCREEN_VERT, BG_FRAG)?;
+    let mesh_prog = compile_program(gl, MESH_VERT, MESH_FRAG)?;
+    let lens_prog = compile_program(gl, LENS_VERT, LENS_FRAG)?;
+    let blit_prog = compile_program(gl, FULLSCREEN_VERT, BLIT_FRAG)?;
+
+    let empty_vao = gl.create_vertex_array()?;
+
+    let housing_vao = gl.create_vertex_array()?;
+    let housing_vbo = gl.create_buffer()?;
+    gl.bind_vertex_array(Some(housing_vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(housing_vbo));
+    let stride = (FLOATS_PER_VERT * 4) as i32;
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 24);
+
+    let lens_vao = gl.create_vertex_array()?;
+    let lens_vbo = gl.create_buffer()?;
+    gl.bind_vertex_array(Some(lens_vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(lens_vbo));
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+    gl.bind_vertex_array(None);
+
+    Ok(GpuResources {
+        fbo,
+        color_tex,
+        depth_rb,
+        bg_prog,
+        mesh_prog,
+        lens_prog,
+        blit_prog,
+        empty_vao,
+        cached_kind: None,
+        housing_vao,
+        housing_vbo,
+        housing_vert_count: 0,
+        lens_vao,
+        lens_vbo,
+        lens_vert_count: 0,
+        dummy_tex,
+    })
+}
+
+unsafe fn ensure_optic_uploaded(gl: &glow::Context, res: &mut GpuResources, kind: Optic3dKind) {
+    if res.cached_kind == Some(kind) {
+        return;
+    }
+    let pair = generate_optic_3d(kind);
+    let h_bytes: &[u8] = std::slice::from_raw_parts(
+        pair.housing_verts.as_ptr() as *const u8,
+        pair.housing_verts.len() * 4,
+    );
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.housing_vbo));
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, h_bytes, glow::STATIC_DRAW);
+    res.housing_vert_count = (pair.housing_verts.len() / FLOATS_PER_VERT) as i32;
+
+    let l_bytes: &[u8] = std::slice::from_raw_parts(
+        pair.lens_verts.as_ptr() as *const u8,
+        pair.lens_verts.len() * 4,
+    );
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.lens_vbo));
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, l_bytes, glow::STATIC_DRAW);
+    res.lens_vert_count = (pair.lens_verts.len() / 5) as i32;
+    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+    let _ = res.depth_rb;
+    res.cached_kind = Some(kind);
+}
+
+unsafe fn compile_program(gl: &glow::Context, vert_src: &str, frag_src: &str) -> Result<glow::Program, String> {
+    let prog = gl.create_program()?;
+    let vs = compile_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+    let fs = compile_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+    gl.attach_shader(prog, vs);
+    gl.attach_shader(prog, fs);
+    gl.link_program(prog);
+    let ok = gl.get_program_link_status(prog);
+    gl.detach_shader(prog, vs);
+    gl.detach_shader(prog, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+    if !ok {
+        let log = gl.get_program_info_log(prog);
+        gl.delete_program(prog);
+        return Err(log);
+    }
+    Ok(prog)
+}
+
+unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader, String> {
+    let sh = gl.create_shader(kind)?;
+    gl.shader_source(sh, src);
+    gl.compile_shader(sh);
+    if !gl.get_shader_compile_status(sh) {
+        let log = gl.get_shader_info_log(sh);
+        gl.delete_shader(sh);
+        return Err(log);
+    }
+    Ok(sh)
+}
+
+unsafe fn set_mat4(gl: &glow::Context, prog: glow::Program, name: &str, m: &[f32; 16]) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_matrix_4_f32_slice(Some(&loc), false, m);
+    }
+}
+
+unsafe fn set_vec3(gl: &glow::Context, prog: glow::Program, name: &str, v: [f32; 3]) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_3_f32(Some(&loc), v[0], v[1], v[2]);
+    }
+}
+
+unsafe fn set_vec2(gl: &glow::Context, prog: glow::Program, name: &str, v: [f32; 2]) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_2_f32(Some(&loc), v[0], v[1]);
+    }
+}
+
+unsafe fn set_f32(gl: &glow::Context, prog: glow::Program, name: &str, v: f32) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_1_f32(Some(&loc), v);
+    }
+}
+
+unsafe fn set_i32(gl: &glow::Context, prog: glow::Program, name: &str, v: i32) {
+    if let Some(loc) = gl.get_uniform_location(prog, name) {
+        gl.uniform_1_i32(Some(&loc), v);
+    }
+}
+
+// ============================================================================
+// Minimal Column-Major Mat4 Math (zero external crates)
+// ============================================================================
+
+const MAT4_IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
+fn mat4_perspective(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> [f32; 16] {
+    let f = 1.0 / (fov_y_rad * 0.5).tan();
+    let nf = 1.0 / (z_near - z_far);
+    [
+        f / aspect, 0.0, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
+        0.0, 0.0, (z_far + z_near) * nf, -1.0,
+        0.0, 0.0, (2.0 * z_far * z_near) * nf, 0.0,
+    ]
+}
+
+fn mat4_look_at(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+    let f = norm3([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]);
+    let s = norm3([
+        f[1] * up[2] - f[2] * up[1],
+        f[2] * up[0] - f[0] * up[2],
+        f[0] * up[1] - f[1] * up[0],
+    ]);
+    let u = [
+        s[1] * f[2] - s[2] * f[1],
+        s[2] * f[0] - s[0] * f[2],
+        s[0] * f[1] - s[1] * f[0],
+    ];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    [
+        s[0], u[0], -f[0], 0.0,
+        s[1], u[1], -f[1], 0.0,
+        s[2], u[2], -f[2], 0.0,
+        -dot(s, eye), -dot(u, eye), dot(f, eye), 1.0,
+    ]
+}
+
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
+}
+
+fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_invert(m: [f32; 16]) -> Option<[f32; 16]> {
+    let mut inv = [0.0f32; 16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+        - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+        - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+        - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+        - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+        - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+        - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    for v in &mut inv {
+        *v *= inv_det;
+    }
+    Some(inv)
+}
+
+// ============================================================================
+// GLSL 330 Core Shaders
+// ============================================================================
+
+const FULLSCREEN_VERT: &str = r#"#version 330 core
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    v_uv = pos;
+    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+const BG_FRAG: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_col;
+
+uniform mat4 u_inv_vp;
+uniform vec3 u_cam_pos;
+uniform int u_env;
+uniform int u_show_target;
+uniform float u_target_scale;
+
+float hash(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 5; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float sdBox2(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Soft realistic palm tree silhouette (curved trunk + radial crown fronds in gentle DOF blur)
+float palmSilhouette(vec2 uv, vec2 base, float h, float lean) {
+    vec2 p = uv - base;
+    float t = clamp(p.y / h, 0.0, 1.0);
+    float trunk_x = lean * t * t * h;
+    float trunk_w = mix(0.014, 0.005, t) * (h / 0.22);
+    float trunk = (p.y >= 0.0 && p.y <= h) ? smoothstep(trunk_w + 0.004, trunk_w - 0.002, abs(p.x - trunk_x)) : 0.0;
+
+    vec2 crown = p - vec2(trunk_x, h);
+    float r = length(crown) / (h * 0.52);
+    float ang = atan(crown.y, crown.x);
+    // 9 drooping tropical palm fronds around the crown
+    float frond_wave = cos(ang * 9.0 + sin(r * 3.4) * 1.1);
+    float droop = 1.0 - smoothstep(0.15, 1.05, r + max(-crown.y, 0.0) * 1.4 - frond_wave * 0.16);
+    float leaves = smoothstep(0.15, 0.65, frond_wave) * smoothstep(1.05, 0.18, r) * droop;
+    return clamp(max(trunk, leaves), 0.0, 1.0);
+}
+
+// Out-of-focus camera lens bokeh orb (soft disc + subtle cat's-eye optical rim)
+vec3 bokehOrb(vec2 p, vec2 center, float rad, vec3 tint, float strength) {
+    float d = length(p - center) / rad;
+    float disc = smoothstep(1.06, 0.78, d);
+    float rim = smoothstep(0.55, 0.94, d) * disc * 0.45;
+    return tint * (disc * 0.72 + rim) * strength;
+}
+
+// Realistic chamfered IPSC / USPSA cardboard silhouette SDF
+float sdUspsaTorso(vec2 p) {
+    // Upper head A/B box + neck + chamfered torso shoulders
+    float head = sdBox2(p - vec2(0.0, 0.66), vec2(0.17, 0.20), 0.025);
+    float neck = sdBox2(p - vec2(0.0, 0.43), vec2(0.11, 0.07), 0.01);
+    vec2 tp = p - vec2(0.0, -0.14);
+    float box = sdBox2(tp, vec2(0.46, 0.54), 0.03);
+    // Shoulder 45-deg chamfers on upper corners of torso
+    float ch = (abs(tp.x) + tp.y - 0.74) * 0.7071;
+    float torso = max(box, ch);
+    return min(head, min(neck, torso));
+}
+
+void main() {
+    vec4 ndc_far = vec4(v_uv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 world_far = u_inv_vp * ndc_far;
+    vec3 dir = normalize(world_far.xyz / world_far.w - u_cam_pos);
+
+    // 3D world projection onto downrange bay plane at z = -12.0
+    float t_plane = (-12.0 - u_cam_pos.z) / min(dir.z, -0.15);
+    vec2 wp = u_cam_pos.xy + dir.xy * t_plane;
+    // Angular view coordinates centered on bore axis (0, 0)
+    vec2 ang = dir.xy / max(-dir.z, 0.15);
+    float grain = (hash(v_uv * 960.0) - 0.5) * 0.016;
+
+    vec3 col;
+    if (u_env == 0) {
+        // ====================================================================
+        // 0: GTA VI Indoor Ammu-Nation Concrete Firing Range Bay
+        // ====================================================================
+        float ceil_line = 0.24;
+        float floor_line = -0.25;
+        if (ang.y > ceil_line) {
+            // Dark acoustic steel ceiling baffles + recessed range light fixtures
+            float rib = sin(wp.x * 5.5) * 0.5 + 0.5;
+            col = vec3(0.07, 0.075, 0.088) * (0.75 + rib * 0.35);
+            float lamp1 = exp(-length(vec2((ang.x + 0.13) * 4.5, (ang.y - 0.265) * 18.0)));
+            float lamp2 = exp(-length(vec2((ang.x - 0.13) * 4.5, (ang.y - 0.265) * 18.0)));
+            col += vec3(1.0, 0.96, 0.88) * (lamp1 + lamp2) * 0.75;
+        } else if (ang.y < floor_line) {
+            // Rubberized dark shooting lane floor + brass/concrete dust texture
+            float depth_t = clamp((-ang.y + floor_line) * 4.5, 0.0, 1.0);
+            float grit = fbm(wp * 4.2) * 0.07;
+            float lane_line = smoothstep(0.012, 0.003, abs(abs(ang.x) - 0.26)) * 0.18;
+            col = mix(vec3(0.14, 0.14, 0.15), vec3(0.07, 0.072, 0.08), depth_t) + grit;
+            col += vec3(0.85, 0.68, 0.18) * lane_line * (1.0 - depth_t * 0.5);
+        } else {
+            // Poured architectural concrete backstop wall with mortar joints, pitting & dual floodlight cones
+            vec2 block_uv = wp * vec2(0.55, 1.10);
+            float row = floor(block_uv.y);
+            block_uv.x += mod(row, 2.0) * 0.5;
+            vec2 gv = abs(fract(block_uv) - 0.5);
+            float mortar_x = smoothstep(0.478, 0.496, gv.x);
+            float mortar_y = smoothstep(0.468, 0.494, gv.y);
+            float mortar = max(mortar_x, mortar_y);
+
+            float macro = fbm(wp * 1.15);
+            float micro = fbm(wp * 7.8);
+            float pits = smoothstep(0.74, 0.88, vnoise(wp * 26.0)) * 0.08;
+            // Subtle downrange lead/carbon impact darkening near center berm
+            float berm_wear = exp(-dot(ang * vec2(2.4, 3.2), ang * vec2(2.4, 3.2))) * 0.11;
+
+            float base = 0.47 + (macro - 0.5) * 0.13 + (micro - 0.5) * 0.06 - mortar * 0.11 - pits - berm_wear;
+
+            // Twin warm halogen/LED overhead floodlight pools + soft ambient bounce
+            float cone1 = exp(-pow((ang.x + 0.13) * 3.4, 2.0)) * smoothstep(-0.30, 0.24, ang.y);
+            float cone2 = exp(-pow((ang.x - 0.13) * 3.4, 2.0)) * smoothstep(-0.30, 0.24, ang.y);
+            float top_ao = smoothstep(ceil_line, ceil_line - 0.045, ang.y);
+            float bot_ao = smoothstep(floor_line, floor_line + 0.045, ang.y);
+            float light = (0.54 + (cone1 + cone2) * 0.46) * (0.72 + 0.28 * top_ao * bot_ao);
+
+            vec3 warm_concrete = mix(vec3(0.92, 0.91, 0.88), vec3(1.02, 0.98, 0.91), clamp(cone1 + cone2, 0.0, 1.0));
+            col = warm_concrete * base * light + grain;
+        }
+    } else if (u_env == 1) {
+        // ====================================================================
+        // 1: Vice Beach Daylight — Rayleigh Sky, Volumetric Clouds, Ocean & Palms
+        // ====================================================================
+        float horizon = -0.035;
+        vec2 sun_pos = vec2(0.22, 0.24);
+        if (ang.y >= horizon) {
+            float h = clamp((ang.y - horizon) * 2.6, 0.0, 1.0);
+            // Rayleigh sky gradient + Mie sun haze
+            vec3 zenith = vec3(0.18, 0.46, 0.84);
+            vec3 horiz_sky = vec3(0.74, 0.88, 0.97);
+            col = mix(horiz_sky, zenith, pow(h, 0.68));
+            float sun_d = length(ang - sun_pos);
+            col += vec3(1.0, 0.95, 0.84) * exp(-sun_d * 5.5) * 0.34;
+
+            // Layered cumulus clouds lit from upper-right sun
+            vec2 cuv = vec2(ang.x * 2.6 + 1.4, (ang.y - horizon) / max(h * 0.65 + 0.18, 0.15) * 0.9);
+            float c1 = fbm(cuv * 1.8);
+            float c2 = fbm(cuv * 1.8 + vec2(0.14, 0.11)); // offset toward sun for self-shadowing
+            float density = smoothstep(0.47, 0.76, c1) * smoothstep(0.0, 0.12, ang.y - horizon);
+            float sun_lit = clamp(0.55 + (c1 - c2) * 3.2, 0.25, 1.05);
+            vec3 cloud_col = mix(vec3(0.60, 0.69, 0.80), vec3(1.0, 0.99, 0.97), sun_lit);
+            col = mix(col, cloud_col, density * 0.88);
+
+            // Distant pastel Ocean Drive Art-Deco mid-rise buildings along horizon
+            float bx = floor(ang.x * 16.0);
+            float bh = (0.025 + hash(vec2(bx, 4.0)) * 0.065) * step(0.28, hash(vec2(bx, 9.0)));
+            if (ang.y - horizon < bh) {
+                vec3 pastel = mix(vec3(0.84, 0.78, 0.75), vec3(0.74, 0.85, 0.88), hash(vec2(bx, 2.0)));
+                // Atmospheric aerial perspective haze
+                col = mix(pastel * 0.88, horiz_sky, 0.38);
+            }
+
+            // Tropical Vice Beach palm silhouettes framing left & right in soft bokeh
+            float palms = palmSilhouette(ang, vec2(-0.23, horizon), 0.23, 0.22)
+                        + palmSilhouette(ang, vec2(0.26, horizon), 0.20, -0.18)
+                        + palmSilhouette(ang, vec2(-0.31, horizon), 0.16, 0.12);
+            col = mix(col, vec3(0.16, 0.26, 0.20), clamp(palms, 0.0, 1.0) * 0.82);
+        } else if (ang.y >= horizon - 0.038) {
+            // Shimmering turquoise Atlantic Ocean strip + white sand beach bar
+            float ot = (horizon - ang.y) / 0.038;
+            if (ot < 0.62) {
+                float wave = vnoise(vec2(ang.x * 65.0, ot * 45.0));
+                col = mix(vec3(0.12, 0.62, 0.74), vec3(0.08, 0.48, 0.64), ot / 0.62) + wave * 0.06;
+            } else {
+                col = vec3(0.86, 0.81, 0.70) + (fbm(wp * 4.0) - 0.5) * 0.05;
+            }
+        } else {
+            // Sun-bleached coastal concrete / asphalt promenade with perspective texture
+            float gt = clamp((horizon - 0.038 - ang.y) * 3.4, 0.0, 1.0);
+            vec2 puv = vec2(ang.x / max(gt + 0.12, 0.12), 1.0 / max(gt + 0.08, 0.08));
+            float asph = fbm(puv * 3.2);
+            col = mix(vec3(0.50, 0.51, 0.49), vec3(0.29, 0.30, 0.31), gt) + (asph - 0.5) * 0.06 + grain;
+        }
+    } else if (u_env == 2) {
+        // ====================================================================
+        // 2: Leonida Sunset — Vice City Skyline, Glowing Windows, Palms & Bay
+        // ====================================================================
+        float horizon = -0.05;
+        vec2 sun_pos = vec2(-0.08, 0.035);
+        if (ang.y >= horizon) {
+            float h = clamp((ang.y - horizon) * 2.3, 0.0, 1.0);
+            // Multi-stop Vice City twilight sky: golden amber -> hot coral-rose -> deep plum -> midnight indigo
+            vec3 c_low = vec3(1.00, 0.56, 0.34);
+            vec3 c_mid = vec3(0.88, 0.27, 0.52);
+            vec3 c_hi  = vec3(0.16, 0.10, 0.29);
+            col = (h < 0.36) ? mix(c_low, c_mid, h / 0.36) : mix(c_mid, c_hi, (h - 0.36) / 0.64);
+
+            // Setting golden solar disc + atmospheric bloom
+            float sun_d = length(ang - sun_pos);
+            col += vec3(1.0, 0.78, 0.42) * exp(-sun_d * 6.5) * 0.52;
+            col += vec3(1.0, 0.94, 0.78) * smoothstep(0.038, 0.026, sun_d) * 0.75;
+
+            // Backlit sunset cloud bands streaked with coral & gold
+            vec2 cuv = vec2(ang.x * 2.8 - 0.6, (ang.y - horizon) * 5.2);
+            float cl = fbm(cuv);
+            float band = smoothstep(0.48, 0.75, cl) * smoothstep(0.02, 0.14, h) * smoothstep(0.85, 0.25, h);
+            vec3 rim_cloud = mix(vec3(0.24, 0.13, 0.30), vec3(1.0, 0.52, 0.44), clamp(1.1 - h * 1.4, 0.0, 1.0));
+            col = mix(col, rim_cloud, band * 0.72);
+
+            // Downtown Vice City high-rise skyline silhouette + lit window grids
+            float col_id = floor(ang.x * 22.0);
+            float has_b = step(0.18, hash(vec2(col_id, 1.3)));
+            float bh = (0.04 + pow(hash(vec2(col_id, 5.7)), 1.5) * 0.145) * has_b;
+            float bx_local = fract(ang.x * 22.0);
+            float by_rel = ang.y - horizon;
+            if (by_rel < bh && bx_local > 0.06 && bx_local < 0.94) {
+                vec3 b_col = vec3(0.09, 0.07, 0.14);
+                // Tiny glowing office/apartment window cells
+                vec2 wcell = vec2(floor(bx_local * 7.0), floor(by_rel * 190.0));
+                vec2 wfrac = fract(vec2(bx_local * 7.0, by_rel * 190.0));
+                float win_on = step(0.64, hash(wcell + col_id * 13.7));
+                float win_mask = step(0.22, wfrac.x) * step(wfrac.x, 0.78) * step(0.25, wfrac.y) * step(wfrac.y, 0.75);
+                vec3 win_tint = mix(vec3(1.0, 0.74, 0.42), vec3(0.98, 0.42, 0.66), hash(wcell + 3.1));
+                b_col += win_tint * win_on * win_mask * 0.55;
+                col = mix(b_col, c_low * 0.45, 0.16);
+            }
+
+            // Causeway palm silhouettes against the sunset
+            float palms = palmSilhouette(ang, vec2(-0.22, horizon), 0.24, 0.18)
+                        + palmSilhouette(ang, vec2(0.24, horizon), 0.22, -0.20);
+            col = mix(col, vec3(0.07, 0.05, 0.11), clamp(palms, 0.0, 1.0) * 0.92);
+        } else {
+            // Biscayne / Vice Bay twilight water reflecting the sunset & city lights
+            float wt = clamp((horizon - ang.y) * 3.8, 0.0, 1.0);
+            float ripple = sin((ang.y - horizon) * 260.0 + fbm(vec2(ang.x * 14.0, wt * 22.0)) * 6.0);
+            vec3 water_base = mix(vec3(0.32, 0.16, 0.30), vec3(0.07, 0.06, 0.12), pow(wt, 0.65));
+            float sun_path = exp(-abs(ang.x - sun_pos.x + ripple * 0.018) * 11.0) * (1.0 - wt * 0.7);
+            col = water_base + vec3(1.0, 0.58, 0.36) * sun_path * (0.45 + 0.25 * ripple) + grain;
+        }
+    } else {
+        // ====================================================================
+        // 3: Night Street — Rain-Slicked Vice City Urban Night + Optical Bokeh
+        // ====================================================================
+        float horizon = -0.04;
+        if (ang.y >= horizon) {
+            float h = clamp((ang.y - horizon) * 2.5, 0.0, 1.0);
+            // Dark nocturnal sky + urban sodium/neon horizon light dome
+            col = mix(vec3(0.08, 0.09, 0.16), vec3(0.025, 0.032, 0.065), pow(h, 0.65));
+
+            // Dark multi-story urban street canyon silhouettes left & right
+            float canyon = smoothstep(0.06, 0.15, abs(ang.x));
+            float b_top = 0.09 + hash(vec2(floor(ang.x * 12.0), 7.0)) * 0.16 * canyon;
+            if (ang.y - horizon < b_top) {
+                col = vec3(0.032, 0.036, 0.055);
+            }
+
+            // Out-of-focus urban night bokeh orbs (streetlights, neon signs, traffic taillights)
+            col += bokehOrb(ang, vec2(-0.19, 0.09), 0.038, vec3(1.0, 0.72, 0.32), 0.42);
+            col += bokehOrb(ang, vec2(0.18, 0.10), 0.034, vec3(1.0, 0.68, 0.30), 0.38);
+            col += bokehOrb(ang, vec2(-0.11, 0.03), 0.026, vec3(0.18, 0.82, 1.0), 0.34);
+            col += bokehOrb(ang, vec2(0.13, 0.035), 0.030, vec3(1.0, 0.24, 0.58), 0.36);
+            col += bokehOrb(ang, vec2(-0.04, -0.01), 0.018, vec3(1.0, 0.14, 0.16), 0.44);
+            col += bokehOrb(ang, vec2(0.05, -0.012), 0.017, vec3(1.0, 0.14, 0.16), 0.40);
+            col += bokehOrb(ang, vec2(0.24, 0.02), 0.042, vec3(0.22, 0.62, 1.0), 0.25);
+        } else {
+            // Rain-wet dark Vice City asphalt reflecting blurred vertical neon & taillight streaks
+            float gt = clamp((horizon - ang.y) * 3.6, 0.0, 1.0);
+            float asph = fbm(vec2(ang.x * 18.0, 1.4 / max(gt + 0.06, 0.06)));
+            float puddle = smoothstep(0.42, 0.68, fbm(wp * 2.4));
+            col = mix(vec3(0.055, 0.062, 0.088), vec3(0.025, 0.028, 0.042), gt) + (asph - 0.5) * 0.025;
+
+            vec3 refl = vec3(0.0);
+            refl += vec3(1.0, 0.68, 0.28) * exp(-abs(ang.x + 0.19) * 18.0) * 0.26;
+            refl += vec3(1.0, 0.24, 0.58) * exp(-abs(ang.x - 0.13) * 20.0) * 0.28;
+            refl += vec3(0.18, 0.82, 1.00) * exp(-abs(ang.x + 0.11) * 22.0) * 0.24;
+            refl += vec3(1.0, 0.14, 0.16) * (exp(-abs(ang.x + 0.04) * 32.0) + exp(-abs(ang.x - 0.05) * 32.0)) * 0.25;
+            col += refl * (0.35 + 0.65 * puddle) * (1.0 - gt * 0.45) + grain;
+        }
+    }
+
+    // ========================================================================
+    // Realistic USPSA / Police B-27 Cardboard & Ink Range Target on Wood Stand
+    // ========================================================================
+    if (u_show_target == 1) {
+        vec2 tp = ang / max(0.068 * u_target_scale, 0.01);
+
+        // Environment lighting multiplier so the physical paper target reacts naturally to Night vs Sun
+        vec3 env_light = vec3(0.95, 0.93, 0.88);
+        if (u_env == 1) env_light = vec3(1.06, 1.03, 0.98);
+        else if (u_env == 2) env_light = vec3(0.96, 0.68, 0.62);
+        else if (u_env == 3) env_light = vec3(0.36, 0.42, 0.56);
+
+        // Twin vertical pine wood target stand uprights behind bottom edge
+        if (tp.y < -0.58 && tp.y > -1.85) {
+            float post = smoothstep(0.048, 0.038, abs(abs(tp.x) - 0.29));
+            vec3 wood = vec3(0.58, 0.43, 0.27) * (0.88 + vnoise(tp * vec2(35.0, 6.0)) * 0.22) * env_light;
+            col = mix(col, wood, post);
+        }
+
+        float d_card = sdUspsaTorso(tp);
+        // Subtle drop shadow onto wall/range behind target
+        float shadow_a = smoothstep(0.08, -0.02, sdUspsaTorso(tp - vec2(0.022, -0.025))) * 0.32;
+        col *= (1.0 - shadow_a * step(0.0, d_card));
+
+        float card_a = smoothstep(0.012, -0.012, d_card);
+        if (card_a > 0.002) {
+            // Corrugated kraft cardboard base with horizontal flute ribs & fiber noise
+            float flutes = sin(tp.y * 150.0) * 0.022;
+            float fiber = (fbm(tp * 18.0) - 0.5) * 0.07;
+            vec3 kraft = (vec3(0.76, 0.61, 0.43) + flutes + fiber) * env_light;
+
+            // Printed matte charcoal-black B-27 center scoring silhouette inset inside cardboard
+            float d_ink = max(d_card + 0.075, sdBox2(tp - vec2(0.0, -0.08), vec2(0.35, 0.44), 0.12));
+            float head_ink = sdBox2(tp - vec2(0.0, 0.66), vec2(0.11, 0.13), 0.02);
+            d_ink = min(d_ink, head_ink);
+            float ink_a = smoothstep(0.010, -0.010, d_ink);
+            vec3 charcoal = (vec3(0.12, 0.13, 0.15) + fiber * 0.3) * env_light;
+            vec3 surf = mix(kraft, charcoal, ink_a * 0.94);
+
+            // Crisp white B-27 concentric scoring rings (X, 10, 9, 8) + head A-zone box
+            float r0 = length(tp * vec2(1.12, 0.92));
+            float rings = smoothstep(0.009, 0.001, abs(r0 - 0.085))
+                        + smoothstep(0.009, 0.001, abs(r0 - 0.175))
+                        + smoothstep(0.009, 0.001, abs(r0 - 0.275))
+                        + smoothstep(0.009, 0.001, abs(head_ink));
+            surf = mix(surf, vec3(0.88, 0.89, 0.90) * env_light, clamp(rings, 0.0, 1.0) * 0.48 * ink_a);
+
+            // High-vis 1-inch fluorescent orange adhesive bullseye paster dead center at (0, 0)
+            float paster = smoothstep(0.032, 0.024, length(tp));
+            surf = mix(surf, vec3(0.98, 0.34, 0.10) * max(env_light, vec3(0.55)), paster * 0.90);
+
+            col = mix(col, surf, card_a);
+        }
+    }
+
+    float vig = clamp(1.03 - dot(v_uv - 0.5, v_uv - 0.5) * 0.55, 0.60, 1.0);
+    frag_col = vec4(col * vig, 1.0);
+}
+"#;
+
+const MESH_VERT: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in float a_mat;
+
+uniform mat4 u_vp;
+
+out vec3 v_wpos;
+out vec3 v_wnorm;
+out float v_mat;
+
+void main() {
+    v_wpos = a_pos;
+    v_wnorm = normalize(a_norm);
+    v_mat = a_mat;
+    gl_Position = u_vp * vec4(a_pos, 1.0);
+}
+"#;
+
+const MESH_FRAG: &str = r#"#version 330 core
+in vec3 v_wpos;
+in vec3 v_wnorm;
+in float v_mat;
+out vec4 frag_col;
+
+uniform vec3 u_cam_pos;
+uniform int u_env;
+
+void main() {
+    vec3 N = normalize(v_wnorm);
+    vec3 V = normalize(u_cam_pos - v_wpos);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+
+    // Glowing ACOG fiber-optic collector rod
+    if (v_mat > 3.5) {
+        float fres = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+        vec3 fiber = mix(vec3(0.95, 0.14, 0.10), vec3(1.0, 0.55, 0.22), fres);
+        frag_col = vec4(fiber, 1.0);
+        return;
+    }
+
+    // Procedural machined knurling on tactical turrets (mat 2.0) and anti-glare threads inside barrel (mat 1.0)
+    if (v_mat > 1.5 && v_mat < 2.5) {
+        float ang = atan(v_wpos.z, v_wpos.x) * 42.0 + atan(v_wpos.y, v_wpos.z) * 24.0;
+        N = normalize(N + vec3(cos(ang), 0.0, sin(ang)) * 0.16);
+    } else if (v_mat > 0.5 && v_mat < 1.5) {
+        // Ultra-matte baffled scope interior
+        float baffle = sin(v_wpos.z * 260.0) * 0.08;
+        N = normalize(N + vec3(0.0, 0.0, baffle));
+    }
+
+    // Base albedo & roughness per material
+    vec3 albedo = vec3(0.095, 0.102, 0.122); // Matte anodized housing
+    float spec_str = 0.28;
+    float shininess = 26.0;
+    if (v_mat > 0.5 && v_mat < 1.5) {
+        albedo = vec3(0.032, 0.034, 0.042); // Inner anti-reflection tube
+        spec_str = 0.05;
+        shininess = 10.0;
+    } else if (v_mat > 1.5 && v_mat < 2.5) {
+        albedo = vec3(0.115, 0.122, 0.145); // Knurled turrets
+        spec_str = 0.36;
+        shininess = 34.0;
+    } else if (v_mat > 2.5) {
+        albedo = vec3(0.072, 0.076, 0.092); // Rail mount
+        spec_str = 0.20;
+    }
+
+    // Environment-matched key light, hemisphere ambient, and directional Fresnel rim light
+    vec3 L_key = normalize(vec3(-0.45, 0.72, 0.52));
+    vec3 L_rim = normalize(vec3(0.65, 0.38, -0.65));
+    vec3 key_col = vec3(0.95, 0.96, 1.0);
+    vec3 sky_amb = vec3(0.18, 0.20, 0.25);
+    vec3 rim_col = vec3(0.42, 0.52, 0.68);
+
+    if (u_env == 1) {
+        // Daylight
+        key_col = vec3(1.05, 1.02, 0.96);
+        sky_amb = vec3(0.22, 0.27, 0.36);
+        rim_col = vec3(0.55, 0.74, 0.98);
+    } else if (u_env == 2) {
+        // Vice Sunset (warm pink / sunset amber rim)
+        key_col = vec3(1.08, 0.72, 0.54);
+        sky_amb = vec3(0.22, 0.14, 0.24);
+        rim_col = vec3(1.0, 0.44, 0.58);
+    } else if (u_env == 3) {
+        // Night (cool steel-blue rim)
+        key_col = vec3(0.48, 0.60, 0.85);
+        sky_amb = vec3(0.08, 0.11, 0.18);
+        rim_col = vec3(0.28, 0.54, 1.0);
+    }
+
+    float ndl = max(dot(N, L_key), 0.0);
+    vec3 H = normalize(L_key + V);
+    float spec = pow(max(dot(N, H), 0.0), shininess) * spec_str;
+
+    float hemi = N.y * 0.5 + 0.5;
+    vec3 amb = mix(vec3(0.05, 0.055, 0.07), sky_amb, hemi);
+
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float rim_dir = max(dot(N, L_rim), 0.0) * 0.65 + 0.35;
+    vec3 rim = rim_col * fres * rim_dir * (v_mat > 0.5 && v_mat < 1.5 ? 0.08 : 0.42);
+
+    vec3 color = albedo * (amb + key_col * ndl * 0.85) + key_col * spec * 0.22 + rim;
+    frag_col = vec4(color, 1.0);
+}
+"#;
+
+const LENS_VERT: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_luv;
+
+uniform mat4 u_vp;
+
+out vec3 v_wpos;
+out vec2 v_luv;
+
+void main() {
+    v_wpos = a_pos;
+    v_luv = a_luv;
+    gl_Position = u_vp * vec4(a_pos, 1.0);
+}
+"#;
+
+const LENS_FRAG: &str = r#"#version 330 core
+in vec3 v_wpos;
+in vec2 v_luv;
+out vec4 frag_col;
+
+uniform vec3 u_cam_pos;
+uniform int u_env;
+uniform int u_is_holo;
+uniform int u_clear_glass;
+uniform int u_is_scope;
+uniform float u_holo_gain;
+uniform float u_eyebox_k;
+uniform float u_ret_tan;
+uniform sampler2D u_ret_tex;
+
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+void main() {
+    // 1. True 3D Collimated Optical Parallax:
+    // Project the viewer's 3D sight ray through the glass onto the infinity focal plane (`dir.xy / -dir.z`).
+    // As you tilt/orbit the 3D optic, the reticle stays anchored to the distant target and clips naturally
+    // behind the 3D scope tube walls via GL_DEPTH_TEST!
+    vec3 ray = normalize(v_wpos - u_cam_pos);
+    vec2 ang_xy = ray.xy / max(-ray.z, 0.1);
+    vec2 ret_uv = vec2(0.5 + ang_xy.x / (2.0 * u_ret_tan), 0.5 - ang_xy.y / (2.0 * u_ret_tan));
+
+    // Physical optical light-transport accumulator (premultiplied: `final = emit + bg * trans`)
+    float trans = 1.0;
+    vec3 emit = vec3(0.0);
+
+    // 2. Optional vanilla scope lens frost / grime behind ocular coating when Clear Glass is OFF
+    if (u_is_scope == 1 && u_clear_glass == 0) {
+        float r_norm = length(v_luv);
+        float frost = clamp(smoothstep(0.42, 1.0, r_norm) * (0.28 + hash(floor(v_luv * 90.0)) * 0.12), 0.0, 0.55);
+        trans *= (1.0 - frost);
+        emit += vec3(0.24, 0.21, 0.18) * frost;
+    }
+
+    // 3. Focal-Plane Projected Reticle / Custom PNG (strictly inside [0..1], zero square border bleed!)
+    if (ret_uv.x > 0.002 && ret_uv.x < 0.998 && ret_uv.y > 0.002 && ret_uv.y < 0.998) {
+        vec4 rtex = texture(u_ret_tex, ret_uv);
+        if (u_is_holo == 1) {
+            // Beam-splitter holographic / LED projection:
+            // - Outer bloom halo adds pure emissive light (zero dark alpha border on PNGs or rings!)
+            // - Dense core subtly compresses bright daylight sky so colors stay saturated in noon sun
+            float env_boost = (u_env == 3) ? 1.24 : ((u_env == 1) ? 0.96 : 1.08);
+            float ra = clamp(rtex.a, 0.0, 1.0);
+            float core_occ = pow(ra, 1.75) * 0.68;
+            trans *= (1.0 - core_occ);
+            emit = emit * (1.0 - core_occ) + rtex.rgb * (ra * (0.94 + 0.16 * u_holo_gain) * env_boost);
+        } else {
+            // 3D Sniper & Magnified Scope: crisp etched stadia + subtle bloom on lit reticle center
+            float ra = clamp(rtex.a, 0.0, 1.0);
+            trans *= (1.0 - ra);
+            emit = emit * (1.0 - ra) + rtex.rgb * ra;
+            float lum = max(rtex.r, max(rtex.g, rtex.b));
+            if (lum > 0.28 && ra > 0.15) {
+                float env_glow = (u_env == 3) ? 0.30 : 0.16;
+                emit += rtex.rgb * (ra * env_glow);
+            }
+        }
+    }
+
+    // 4. Curved Meniscus Glass Normal & Environment-Matched Fresnel AR Sheen
+    vec3 N_glass = normalize(vec3(v_luv * 0.46, 1.0));
+    vec3 V = -ray;
+    float fres = pow(1.0 - max(dot(N_glass, V), 0.0), 3.0);
+    float sheen_arc = pow(max(0.0, 1.0 - abs(v_luv.x * 0.72 + v_luv.y * 0.68 - 0.18) * 3.4), 2.2);
+
+    vec3 ar_tint = vec3(0.10, 0.38, 0.52); // Cyan-emerald multi-coating
+    if (u_env == 2) {
+        ar_tint = mix(ar_tint, vec3(0.92, 0.42, 0.52), 0.58); // Warm Vice Sunset reflection
+    } else if (u_env == 1) {
+        ar_tint = vec3(0.24, 0.54, 0.78);
+    }
+    emit += ar_tint * (0.022 + fres * 0.17 + sheen_arc * 0.055);
+
+    // 5. Realistic Off-Axis Eyebox Scope Shadow (Lunar Exit-Pupil Vignette!)
+    // Shifts opposite to camera off-axis angle and naturally occludes both world and reticle
+    vec2 pupil_shift = (u_cam_pos.xy / max(u_cam_pos.z, 0.3)) * (1.35 * u_eyebox_k);
+    float pupil_r = length(v_luv + pupil_shift);
+    float shadow_start = (u_is_scope == 1) ? 0.76 : 0.88;
+    float eyebox_shadow = smoothstep(shadow_start, 1.15, pupil_r);
+    float rim_ao = smoothstep(0.87, 1.02, length(v_luv)) * 0.34;
+    float dark_a = clamp(max(eyebox_shadow * 0.94, rim_ao), 0.0, 0.97);
+
+    trans *= (1.0 - dark_a);
+    emit = emit * (1.0 - dark_a) + vec3(0.014, 0.016, 0.022) * dark_a;
+
+    frag_col = vec4(clamp(emit, 0.0, 1.0), clamp(1.0 - trans, 0.0, 1.0));
+}
+"#;
+
+const BLIT_FRAG: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_col;
+
+uniform sampler2D u_fbo_tex;
+uniform vec2 u_size_px;
+uniform float u_radius_px;
+
+void main() {
+    vec2 px = v_uv * u_size_px;
+    vec2 half_sz = u_size_px * 0.5;
+    vec2 q = abs(px - half_sz) - (half_sz - vec2(u_radius_px));
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius_px;
+    float alpha = clamp(0.5 - d, 0.0, 1.0);
+    vec3 col = texture(u_fbo_tex, v_uv).rgb;
+    frag_col = vec4(col, alpha);
+}
+"#;

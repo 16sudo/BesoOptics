@@ -1,0 +1,2301 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![deny(warnings)]
+
+mod dgtex;
+mod gl_viewport;
+mod holo;
+mod logo;
+mod mesh3d;
+mod reticle;
+mod sandbox;
+mod theme;
+mod viewport;
+mod widgets;
+#[cfg(windows)]
+mod win_dialogs;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use image::{imageops::FilterType, RgbaImage};
+
+use holo::{
+    find_vanilla_wsp, patch_weapon_surface_presets, render_holo_mask, render_holo_preview, write_live_ini,
+    HoloConfig, HoloStyle, ALL_HOLO_FILENAMES, LIVE_PACK_SLOTS,
+};
+use reticle::{auto_crop_transform, load_custom_png, render_reticle, PngTransform, ReticleConfig, ReticleStyle};
+use sandbox::{
+    draw_symmetry_canvas_widget, render_sandbox_holo_mask, render_sandbox_scope_rgba, ArmsMode, DrawSymmetry,
+    RingMode, SandboxConfig, SandboxTemplate,
+};
+use theme::{
+    current_theme, lerp_color, paint_top_ribbon, pal, set_theme, UiTheme, ANIM_SECS, HAIRLINE, STATUS_ERR, STATUS_OK,
+    STATUS_WARN,
+};
+use viewport::{
+    draw_holo_stage, draw_scope_stage, hairline_sep, projected_reticle_fraction, Backdrop, OpticModel,
+    ScopeMagnification, ViewportCache, ViewportToggles,
+};
+use widgets::{
+    collapsible_section, compact_segmented, ghost_danger_button, hairline_slider, icon_gear_button, ios_switch_row,
+    paint_toast, png_drop_strip, primary_button, secondary_button, segmented_control, surface_card, swatch_picker,
+};
+
+const PREVIEW_SIZE: u32 = 512;
+const HOLO_PREVIEW_SIZE: u32 = 256;
+
+const SCOPE_SWATCHES: [(&str, [u8; 3]); 6] = [
+    ("Vice Rose", [244, 63, 133]),
+    ("Crimson", [238, 28, 28]),
+    ("Emerald", [32, 240, 102]),
+    ("Cyan", [40, 220, 255]),
+    ("Amber", [255, 188, 24]),
+    ("Black", [12, 12, 14]),
+];
+
+const HOLO_SWATCHES: [(&str, [u8; 3]); 6] = [
+    ("Vice Rose", [255, 71, 133]),
+    ("Neon Green", [24, 255, 72]),
+    ("Crimson Red", [255, 24, 24]),
+    ("Cyber Cyan", [20, 232, 255]),
+    ("Amber Gold", [255, 192, 24]),
+    ("Pure White", [250, 252, 255]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Holo,
+    Scope,
+    Sandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoloInstallMode {
+    AllSights,
+    LiveSixPack,
+    PickSights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxTarget {
+    RedDots,
+    Scopes,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxPreviewOptic {
+    Holo,
+    Scope,
+}
+
+enum WorkerDone {
+    Applied { summary: String, elapsed_ms: u128 },
+    Exported { path: PathBuf, elapsed_ms: u128 },
+    Failed(String),
+}
+
+struct ToastState {
+    color: Color32,
+    text: String,
+    created_at: Instant,
+    sticky: bool,
+}
+
+#[derive(Clone)]
+struct DetectedPort {
+    name: String,
+    path: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+struct AppSettings {
+    theme: UiTheme,
+    default_3d: bool,
+    install_live_plugin: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: UiTheme::ViceSunset,
+            default_3d: true,
+            install_live_plugin: true,
+        }
+    }
+}
+
+struct BesoOpticsApp {
+    logo_tex: egui::TextureHandle,
+    tab: ActiveTab,
+    settings_open: bool,
+    settings: AppSettings,
+    optic_model: OpticModel,
+    scope_mag: ScopeMagnification,
+    backdrop: Backdrop,
+    vp_toggles: ViewportToggles,
+    vp_cache: ViewportCache,
+
+    // 3D Sniper & Magnified Scope state
+    cfg: ReticleConfig,
+    last_rendered_cfg: Option<ReticleConfig>,
+    custom_png: Option<RgbaImage>,
+    custom_png_name: Option<String>,
+    custom_png_thumb: Option<egui::TextureHandle>,
+    custom_png_dirty: bool,
+    scope_crop_open: bool,
+    install_clear_glass: bool,
+    install_real_brands: bool,
+    preview_tex: Option<egui::TextureHandle>,
+
+    // Holo & Red-Dot state
+    holo_cfg: HoloConfig,
+    holo_install_mode: HoloInstallMode,
+    last_rendered_holo: Option<(HoloConfig, bool)>,
+    holo_custom_png: Option<RgbaImage>,
+    holo_custom_png_name: Option<String>,
+    holo_custom_png_thumb: Option<egui::TextureHandle>,
+    holo_custom_png_dirty: bool,
+    holo_crop_open: bool,
+    holo_preview_tex: Option<egui::TextureHandle>,
+    wsp_source_path: Option<PathBuf>,
+
+    // Crosshair Sandbox Creator state
+    sandbox_cfg: SandboxConfig,
+    sandbox_tpl: SandboxTemplate,
+    sandbox_target: SandboxTarget,
+    sandbox_preview_kind: SandboxPreviewOptic,
+    sandbox_holo_tex: Option<egui::TextureHandle>,
+    sandbox_scope_tex: Option<egui::TextureHandle>,
+    last_rendered_sandbox: Option<(SandboxConfig, SandboxPreviewOptic, bool)>,
+    sandbox_last_drag: Option<[f32; 2]>,
+    sandbox_draw_open: bool,
+
+    // Universal Ports & Trainers
+    detected_ports: Vec<DetectedPort>,
+    apply_all_ports: bool,
+    runner_dir: String,
+    presets_dir: PathBuf,
+
+    busy: bool,
+    worker_rx: Option<Receiver<WorkerDone>>,
+    toast: Option<ToastState>,
+}
+
+impl BesoOpticsApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = load_app_settings();
+        theme::install_fonts(&cc.egui_ctx);
+        set_theme(&cc.egui_ctx, settings.theme);
+        let logo_tex = logo::load_header_logo_tex(&cc.egui_ctx);
+
+        let detected_ports = detect_all_runners();
+        let primary_runner = detected_ports.first().map(|p| p.path.clone());
+        let wsp_source_path = primary_runner
+            .as_deref()
+            .and_then(find_vanilla_wsp)
+            .or_else(|| find_vanilla_wsp(Path::new("")));
+        let runner = primary_runner.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let presets_dir = locate_presets_dir();
+
+        Self {
+            logo_tex,
+            tab: ActiveTab::Holo,
+            settings_open: false,
+            settings,
+            optic_model: OpticModel::StiffTipDot,
+            scope_mag: ScopeMagnification::Sniper8x,
+            backdrop: Backdrop::Sunset,
+            vp_toggles: ViewportToggles {
+                mode_3d: settings.default_3d,
+                show_guides: false,
+                show_target: false,
+                show_bc4: false,
+            },
+            vp_cache: ViewportCache::default(),
+
+            cfg: ReticleConfig::preset(ReticleStyle::MilDot),
+            last_rendered_cfg: None,
+            custom_png: None,
+            custom_png_name: None,
+            custom_png_thumb: None,
+            custom_png_dirty: false,
+            scope_crop_open: false,
+            install_clear_glass: true,
+            install_real_brands: true,
+            preview_tex: None,
+
+            holo_cfg: HoloConfig::preset(HoloStyle::EoTechRing),
+            holo_install_mode: HoloInstallMode::AllSights,
+            last_rendered_holo: None,
+            holo_custom_png: None,
+            holo_custom_png_name: None,
+            holo_custom_png_thumb: None,
+            holo_custom_png_dirty: false,
+            holo_crop_open: false,
+            holo_preview_tex: None,
+            wsp_source_path,
+
+            sandbox_cfg: SandboxConfig::from_template(SandboxTemplate::ProCross),
+            sandbox_tpl: SandboxTemplate::ProCross,
+            sandbox_target: SandboxTarget::RedDots,
+            sandbox_preview_kind: SandboxPreviewOptic::Holo,
+            sandbox_holo_tex: None,
+            sandbox_scope_tex: None,
+            last_rendered_sandbox: None,
+            sandbox_last_drag: None,
+            sandbox_draw_open: true,
+
+            apply_all_ports: detected_ports.len() > 1,
+            detected_ports,
+            runner_dir: runner,
+            presets_dir,
+            busy: false,
+            worker_rx: None,
+            toast: None,
+        }
+    }
+
+    fn set_toast(&mut self, color: Color32, text: impl Into<String>, sticky: bool) {
+        self.toast = Some(ToastState {
+            color,
+            text: text.into(),
+            created_at: Instant::now(),
+            sticky,
+        });
+    }
+
+    fn sync_holo_install_flags(&mut self) {
+        if self.holo_cfg.style == HoloStyle::CustomPng && self.holo_install_mode == HoloInstallMode::LiveSixPack {
+            self.holo_install_mode = HoloInstallMode::AllSights;
+        }
+        match self.holo_install_mode {
+            HoloInstallMode::AllSights => {
+                self.holo_cfg.live_six_shape_pack = false;
+                self.holo_cfg.apply_pistol_holo = true;
+                self.holo_cfg.apply_rifle_holo = true;
+                self.holo_cfg.apply_red_dots = true;
+            }
+            HoloInstallMode::LiveSixPack => {
+                self.holo_cfg.live_six_shape_pack = true;
+            }
+            HoloInstallMode::PickSights => {
+                self.holo_cfg.live_six_shape_pack = false;
+            }
+        }
+    }
+
+    fn target_runner_dirs(&self) -> Vec<PathBuf> {
+        let current = PathBuf::from(self.runner_dir.trim());
+        if self.apply_all_ports && !self.detected_ports.is_empty() {
+            let mut list: Vec<PathBuf> = self.detected_ports.iter().map(|p| p.path.clone()).collect();
+            if current.is_dir() && !list.iter().any(|p| p == &current) {
+                list.push(current);
+            }
+            list
+        } else if !current.as_os_str().is_empty() && current.is_dir() {
+            vec![current]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn refresh_previews_if_needed(&mut self, ctx: &egui::Context) {
+        match self.tab {
+            ActiveTab::Scope => {
+                let changed = self.last_rendered_cfg.as_ref() != Some(&self.cfg)
+                    || self.custom_png_dirty
+                    || self.preview_tex.is_none();
+                if changed {
+                    let img = render_reticle(&self.cfg, PREVIEW_SIZE, self.custom_png.as_ref(), false);
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [PREVIEW_SIZE as usize, PREVIEW_SIZE as usize],
+                        img.as_raw(),
+                    );
+                    match &mut self.preview_tex {
+                        Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.preview_tex =
+                                Some(ctx.load_texture("reticle_preview", color_img, egui::TextureOptions::LINEAR));
+                        }
+                    }
+                    self.last_rendered_cfg = Some(self.cfg.clone());
+                    self.custom_png_dirty = false;
+                }
+            }
+            ActiveTab::Holo => {
+                let bc4_mode = self.vp_toggles.show_bc4;
+                let state_key = (self.holo_cfg.clone(), bc4_mode);
+                let changed = self.last_rendered_holo.as_ref() != Some(&state_key)
+                    || self.holo_custom_png_dirty
+                    || self.holo_preview_tex.is_none();
+                if changed {
+                    let (glow, filter) = if bc4_mode {
+                        let raw_128 = render_holo_mask(&self.holo_cfg, 128, self.holo_custom_png.as_ref());
+                        let q_128 = dgtex::quantize_preview_bc4(&raw_128);
+                        let preview = render_holo_preview(
+                            &q_128,
+                            self.holo_cfg.color,
+                            self.holo_cfg.hot_core,
+                            self.holo_cfg.brightness,
+                        );
+                        (preview, egui::TextureOptions::NEAREST)
+                    } else {
+                        let mask = render_holo_mask(&self.holo_cfg, HOLO_PREVIEW_SIZE, self.holo_custom_png.as_ref());
+                        let preview = render_holo_preview(
+                            &mask,
+                            self.holo_cfg.color,
+                            self.holo_cfg.hot_core,
+                            self.holo_cfg.brightness,
+                        );
+                        (preview, egui::TextureOptions::LINEAR)
+                    };
+                    let (gw, gh) = glow.dimensions();
+                    let color_img =
+                        egui::ColorImage::from_rgba_unmultiplied([gw as usize, gh as usize], glow.as_raw());
+                    match &mut self.holo_preview_tex {
+                        Some(tex) => tex.set(color_img, filter),
+                        None => {
+                            self.holo_preview_tex = Some(ctx.load_texture("holo_preview", color_img, filter));
+                        }
+                    }
+                    self.last_rendered_holo = Some(state_key);
+                    self.holo_custom_png_dirty = false;
+                }
+            }
+            ActiveTab::Sandbox => {
+                let bc4_mode = self.vp_toggles.show_bc4;
+                let key = (self.sandbox_cfg.clone(), self.sandbox_preview_kind, bc4_mode);
+                if self.last_rendered_sandbox.as_ref() != Some(&key)
+                    || (self.sandbox_preview_kind == SandboxPreviewOptic::Holo && self.sandbox_holo_tex.is_none())
+                    || (self.sandbox_preview_kind == SandboxPreviewOptic::Scope && self.sandbox_scope_tex.is_none())
+                {
+                    if self.sandbox_preview_kind == SandboxPreviewOptic::Holo {
+                        let (glow, filter) = if bc4_mode {
+                            let raw_128 = render_sandbox_holo_mask(&self.sandbox_cfg, 128);
+                            let q_128 = dgtex::quantize_preview_bc4(&raw_128);
+                            (
+                                render_holo_preview(&q_128, self.sandbox_cfg.color, true, self.sandbox_cfg.brightness),
+                                egui::TextureOptions::NEAREST,
+                            )
+                        } else {
+                            let mask = render_sandbox_holo_mask(&self.sandbox_cfg, HOLO_PREVIEW_SIZE);
+                            (
+                                render_holo_preview(&mask, self.sandbox_cfg.color, true, self.sandbox_cfg.brightness),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        };
+                        let (gw, gh) = glow.dimensions();
+                        let ci = egui::ColorImage::from_rgba_unmultiplied([gw as usize, gh as usize], glow.as_raw());
+                        match &mut self.sandbox_holo_tex {
+                            Some(t) => t.set(ci, filter),
+                            None => self.sandbox_holo_tex = Some(ctx.load_texture("sb_holo_prev", ci, filter)),
+                        }
+                    } else {
+                        let rgba = render_sandbox_scope_rgba(&self.sandbox_cfg, PREVIEW_SIZE, false);
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(
+                            [PREVIEW_SIZE as usize, PREVIEW_SIZE as usize],
+                            rgba.as_raw(),
+                        );
+                        match &mut self.sandbox_scope_tex {
+                            Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.sandbox_scope_tex =
+                                    Some(ctx.load_texture("sb_scope_prev", ci, egui::TextureOptions::LINEAR));
+                            }
+                        }
+                    }
+                    self.last_rendered_sandbox = Some(key);
+                }
+            }
+        }
+    }
+
+    fn load_png_from_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match load_custom_png(&path) {
+            Ok(img) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let thumb_rgba = image::imageops::resize(&img, 64, 64, FilterType::Triangle);
+                let thumb_ci = egui::ColorImage::from_rgba_unmultiplied([64, 64], thumb_rgba.as_raw());
+                if self.tab == ActiveTab::Scope {
+                    self.cfg.png_tf = auto_crop_transform(&img, 0, 0.85);
+                    self.custom_png = Some(img);
+                    self.custom_png_name = name.clone();
+                    self.custom_png_thumb =
+                        Some(ctx.load_texture("scope_png_thumb", thumb_ci, egui::TextureOptions::LINEAR));
+                    self.cfg.style = ReticleStyle::CustomPng;
+                    self.custom_png_dirty = true;
+                } else {
+                    self.tab = ActiveTab::Holo;
+                    self.holo_cfg.png_tf = auto_crop_transform(&img, 0, 0.88);
+                    self.holo_custom_png = Some(img);
+                    self.holo_custom_png_name = name.clone();
+                    self.holo_custom_png_thumb =
+                        Some(ctx.load_texture("holo_png_thumb", thumb_ci, egui::TextureOptions::LINEAR));
+                    self.holo_cfg.style = HoloStyle::CustomPng;
+                    if self.holo_install_mode == HoloInstallMode::LiveSixPack {
+                        self.holo_install_mode = HoloInstallMode::AllSights;
+                    }
+                    self.holo_custom_png_dirty = true;
+                }
+                self.set_toast(
+                    STATUS_OK,
+                    format!("Loaded {}", name.unwrap_or_else(|| path.display().to_string())),
+                    false,
+                );
+            }
+            Err(e) => self.set_toast(STATUS_ERR, e, false),
+        }
+    }
+
+    fn start_apply_scope(&mut self) {
+        let runners = self.target_runner_dirs();
+        if runners.is_empty() {
+            self.set_toast(STATUS_ERR, "Select your GTA VI game folder first.", false);
+            return;
+        }
+        if self.cfg.style == ReticleStyle::CustomPng && self.custom_png.is_none() {
+            self.set_toast(STATUS_ERR, "Drop or select a PNG image first.", false);
+            return;
+        }
+
+        let cfg = self.cfg.clone();
+        let custom_png = self.custom_png.clone();
+        let install_glass = self.install_clear_glass;
+        let install_brands = self.install_real_brands;
+        let presets_dir = self.presets_dir.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.busy = true;
+        self.worker_rx = Some(rx);
+        self.set_toast(pal().accent, "Installing reticle to all magnified scopes…", true);
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = (|| -> Result<String, String> {
+                let reticle_img = render_reticle(&cfg, 2048, custom_png.as_ref(), true);
+                deploy_scope_image_to_runners(&reticle_img, &runners, &presets_dir, install_glass, install_brands)
+            })();
+
+            let msg = match res {
+                Ok(summary) => WorkerDone::Applied {
+                    summary,
+                    elapsed_ms: t0.elapsed().as_millis(),
+                },
+                Err(e) => WorkerDone::Failed(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn start_apply_holo(&mut self) {
+        self.sync_holo_install_flags();
+
+        let runners = self.target_runner_dirs();
+        if runners.is_empty() {
+            self.set_toast(STATUS_ERR, "Select your GTA VI game folder first.", false);
+            return;
+        }
+        if self.holo_cfg.style == HoloStyle::CustomPng && self.holo_custom_png.is_none() {
+            self.set_toast(STATUS_ERR, "Drop or select a PNG image first.", false);
+            return;
+        }
+        let targets = self.holo_cfg.selected_targets();
+        if !self.holo_cfg.live_six_shape_pack && targets.is_empty() {
+            self.set_toast(STATUS_ERR, "Turn on at least one sight group.", false);
+            return;
+        }
+
+        let cfg = self.holo_cfg.clone();
+        let custom_png = self.holo_custom_png.clone();
+        let presets_dir = self.presets_dir.clone();
+        let deploy_live = self.settings.install_live_plugin;
+        let wsp_src = self
+            .wsp_source_path
+            .clone()
+            .or_else(|| runners.iter().find_map(|r| find_vanilla_wsp(r)));
+
+        let (tx, rx) = mpsc::channel();
+        self.busy = true;
+        self.worker_rx = Some(rx);
+        self.set_toast(pal().accent, "Installing red-dot & holo reticles…", true);
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = (|| -> Result<String, String> {
+                let mut encoded_files: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                if cfg.live_six_shape_pack && cfg.style != HoloStyle::CustomPng {
+                    for &(filename, key, style) in LIVE_PACK_SLOTS {
+                        let mut slot_cfg = cfg.clone();
+                        slot_cfg.style = style;
+                        if style == HoloStyle::CleanDot {
+                            slot_cfg.dot_size = cfg.dot_size.max(1.2);
+                        }
+                        let mask = render_holo_mask(&slot_cfg, 128, None);
+                        encoded_files.push((filename, dgtex::encode_holo_reticle_dgtex(key, &mask)));
+                    }
+                } else {
+                    let mask = render_holo_mask(&cfg, 128, custom_png.as_ref());
+                    for &(filename, key) in &targets {
+                        encoded_files.push((filename, dgtex::encode_holo_reticle_dgtex(key, &mask)));
+                    }
+                }
+
+                deploy_holo_files_to_runners(
+                    &encoded_files,
+                    &cfg,
+                    &runners,
+                    &presets_dir,
+                    wsp_src.as_deref(),
+                    deploy_live,
+                )
+            })();
+
+            let msg = match res {
+                Ok(summary) => WorkerDone::Applied {
+                    summary,
+                    elapsed_ms: t0.elapsed().as_millis(),
+                },
+                Err(e) => WorkerDone::Failed(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn start_apply_sandbox(&mut self) {
+        let runners = self.target_runner_dirs();
+        if runners.is_empty() {
+            self.set_toast(STATUS_ERR, "Select your GTA VI game folder first.", false);
+            return;
+        }
+
+        let sb = self.sandbox_cfg.clone();
+        let target = self.sandbox_target;
+        let presets_dir = self.presets_dir.clone();
+        let install_glass = self.install_clear_glass;
+        let install_brands = self.install_real_brands;
+        let deploy_live = self.settings.install_live_plugin;
+        let wsp_src = self
+            .wsp_source_path
+            .clone()
+            .or_else(|| runners.iter().find_map(|r| find_vanilla_wsp(r)));
+
+        let (tx, rx) = mpsc::channel();
+        self.busy = true;
+        self.worker_rx = Some(rx);
+        self.set_toast(pal().accent, "Encoding custom Sandbox crosshair…", true);
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = (|| -> Result<String, String> {
+                let mut parts = Vec::new();
+                if matches!(target, SandboxTarget::RedDots | SandboxTarget::Both) {
+                    let mask = render_sandbox_holo_mask(&sb, 128);
+                    let mut holo_equiv = HoloConfig::preset(HoloStyle::EoTechRing);
+                    holo_equiv.color = sb.color;
+                    holo_equiv.brightness = sb.brightness;
+                    holo_equiv.optic_scale = sb.optic_scale;
+                    holo_equiv.live_six_shape_pack = false;
+                    let all_targets = holo_equiv.selected_targets();
+                    let mut encoded = Vec::with_capacity(all_targets.len());
+                    for (filename, key) in all_targets {
+                        encoded.push((filename, dgtex::encode_holo_reticle_dgtex(key, &mask)));
+                    }
+                    let s = deploy_holo_files_to_runners(
+                        &encoded,
+                        &holo_equiv,
+                        &runners,
+                        &presets_dir,
+                        wsp_src.as_deref(),
+                        deploy_live,
+                    )?;
+                    parts.push(s);
+                }
+                if matches!(target, SandboxTarget::Scopes | SandboxTarget::Both) {
+                    let scope_rgba = render_sandbox_scope_rgba(&sb, 2048, true);
+                    let s = deploy_scope_image_to_runners(
+                        &scope_rgba,
+                        &runners,
+                        &presets_dir,
+                        install_glass,
+                        install_brands,
+                    )?;
+                    parts.push(s);
+                }
+                Ok(parts.join(" + "))
+            })();
+
+            let msg = match res {
+                Ok(summary) => WorkerDone::Applied {
+                    summary,
+                    elapsed_ms: t0.elapsed().as_millis(),
+                },
+                Err(e) => WorkerDone::Failed(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn start_export(&mut self, out_path: PathBuf) {
+        match self.tab {
+            ActiveTab::Scope => {
+                if self.cfg.style == ReticleStyle::CustomPng && self.custom_png.is_none() {
+                    self.set_toast(STATUS_ERR, "Drop or select a PNG image first.", false);
+                    return;
+                }
+                let cfg = self.cfg.clone();
+                let custom_png = self.custom_png.clone();
+                let (tx, rx) = mpsc::channel();
+                self.busy = true;
+                self.worker_rx = Some(rx);
+                self.set_toast(pal().accent, "Exporting 2048×2048 BC7 .dgtex…", true);
+
+                thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let reticle_img = render_reticle(&cfg, 2048, custom_png.as_ref(), true);
+                    let msg = match dgtex::write_scope_reticle_dgtex(&reticle_img, &out_path) {
+                        Ok(_) => WorkerDone::Exported {
+                            path: out_path,
+                            elapsed_ms: t0.elapsed().as_millis(),
+                        },
+                        Err(e) => WorkerDone::Failed(format!("Export failed: {e}")),
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ActiveTab::Holo => {
+                self.sync_holo_install_flags();
+                if self.holo_cfg.style == HoloStyle::CustomPng && self.holo_custom_png.is_none() {
+                    self.set_toast(STATUS_ERR, "Drop or select a PNG image first.", false);
+                    return;
+                }
+                let cfg = self.holo_cfg.clone();
+                let custom_png = self.holo_custom_png.clone();
+                let key = cfg
+                    .selected_targets()
+                    .first()
+                    .map(|(_, k)| *k)
+                    .unwrap_or(holo::PISTOL_HOLO_TARGETS[0].1);
+                let (tx, rx) = mpsc::channel();
+                self.busy = true;
+                self.worker_rx = Some(rx);
+                self.set_toast(pal().accent, "Exporting 128×128 BC4 .dgtex…", true);
+
+                thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let mask = render_holo_mask(&cfg, 128, custom_png.as_ref());
+                    let msg = match dgtex::write_holo_reticle_dgtex(key, &mask, &out_path) {
+                        Ok(_) => WorkerDone::Exported {
+                            path: out_path,
+                            elapsed_ms: t0.elapsed().as_millis(),
+                        },
+                        Err(e) => WorkerDone::Failed(format!("Export failed: {e}")),
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ActiveTab::Sandbox => {
+                let sb = self.sandbox_cfg.clone();
+                let export_scope = self.sandbox_preview_kind == SandboxPreviewOptic::Scope
+                    || self.sandbox_target == SandboxTarget::Scopes;
+                let (tx, rx) = mpsc::channel();
+                self.busy = true;
+                self.worker_rx = Some(rx);
+                self.set_toast(pal().accent, "Exporting Sandbox .dgtex…", true);
+
+                thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let res = if export_scope {
+                        let rgba = render_sandbox_scope_rgba(&sb, 2048, true);
+                        dgtex::write_scope_reticle_dgtex(&rgba, &out_path)
+                    } else {
+                        let mask = render_sandbox_holo_mask(&sb, 128);
+                        dgtex::write_holo_reticle_dgtex(holo::RED_DOT_TARGETS[1].1, &mask, &out_path)
+                    };
+                    let msg = match res {
+                        Ok(_) => WorkerDone::Exported {
+                            path: out_path,
+                            elapsed_ms: t0.elapsed().as_millis(),
+                        },
+                        Err(e) => WorkerDone::Failed(format!("Export failed: {e}")),
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+        }
+    }
+
+    fn restore_vanilla(&mut self) {
+        let runners = self.target_runner_dirs();
+        let mut removed_any = false;
+
+        for runner in runners {
+            let tex_dir = runner.join("mods").join("textures").join("custom-optics");
+            let wsp_file = runner
+                .join("mods")
+                .join("platform")
+                .join("data")
+                .join("weapon_surface_presets.zmt");
+            let live_ini = runner.join("mods").join("custom-optics-live.ini");
+            let live_asi = runner.join("plugins").join("CustomOpticsLive.asi");
+            let live_scr = runner.join("scripts").join("CustomOpticsLive.asi");
+            let live_dll = runner.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll");
+
+            if tex_dir.exists() && fs::remove_dir_all(&tex_dir).is_ok() {
+                removed_any = true;
+            }
+            for p in [wsp_file, live_ini, live_asi, live_scr, live_dll] {
+                if p.is_file() && fs::remove_file(&p).is_ok() {
+                    removed_any = true;
+                }
+            }
+        }
+
+        if removed_any {
+            self.set_toast(STATUS_OK, "Restored default GTA VI optics — restart game.", false);
+        } else {
+            self.set_toast(pal().text_secondary, "Already using default GTA VI optics.", false);
+        }
+    }
+
+    fn draw_header(&mut self, ctx: &egui::Context) {
+        let tp = pal();
+        egui::TopBottomPanel::top("beso_header")
+            .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 10,
+            }))
+            .show(ctx, |ui| {
+                // Subtle 2px Vice Sunset top window ribbon matching the new banner
+                let full_top = Rect::from_min_max(
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(ctx.screen_rect().width(), 2.0),
+                );
+                paint_top_ribbon(ui.painter(), full_top);
+
+                ui.horizontal(|ui| {
+                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                    logo::paint_logo_tex(ui.painter(), logo_rect, &self.logo_tex);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("BesoOptics").size(17.0).strong().color(tp.text_primary));
+
+                    // Clean version pill badge inspired by the banner (`GTA VI • v2.2`)
+                    let badge_txt = "GTA VI · v2.2";
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(badge_txt.into(), FontId::monospace(10.0), tp.text_secondary);
+                    let (b_rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(b_rect, CornerRadius::same(10), tp.bg_input);
+                    ui.painter().galley(
+                        Pos2::new(b_rect.left() + 8.0, b_rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        tp.text_secondary,
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_gear_button(ui, "btn_header_settings", self.settings_open) {
+                            self.settings_open = !self.settings_open;
+                        }
+                        ui.add_space(6.0);
+                        if compact_segmented(
+                            ui,
+                            "main_mode_tabs",
+                            &mut self.tab,
+                            &[
+                                (ActiveTab::Holo, "Red Dots & Holos"),
+                                (ActiveTab::Scope, "Sniper & Scopes"),
+                                (ActiveTab::Sandbox, "Sandbox"),
+                            ],
+                            124.0,
+                            30.0,
+                            true,
+                        ) {
+                            self.settings_open = false;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_footer(&mut self, ctx: &egui::Context) {
+        let tp = pal();
+        egui::TopBottomPanel::bottom("beso_footer")
+            .frame(egui::Frame::NONE.fill(tp.bg_card).inner_margin(egui::Margin::symmetric(20, 10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ghost_danger_button(ui, "btn_restore", "Restore Vanilla", !self.busy, Vec2::new(108.0, 32.0)) {
+                        self.restore_vanilla();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let apply_label = if self.busy {
+                            "Applying…"
+                        } else {
+                            match self.tab {
+                                ActiveTab::Scope => "Apply to All Scopes",
+                                ActiveTab::Holo => match self.holo_install_mode {
+                                    HoloInstallMode::AllSights => "Apply to All Red Dots",
+                                    HoloInstallMode::LiveSixPack => "Apply 6-Shape Pack",
+                                    HoloInstallMode::PickSights => "Apply Selected Sights",
+                                },
+                                ActiveTab::Sandbox => match self.sandbox_target {
+                                    SandboxTarget::RedDots => "Apply to Red Dots",
+                                    SandboxTarget::Scopes => "Apply to All Scopes",
+                                    SandboxTarget::Both => "Apply to All Optics",
+                                },
+                            }
+                        };
+                        if primary_button(ui, "btn_apply", apply_label, !self.busy, Vec2::new(164.0, 32.0)) {
+                            match self.tab {
+                                ActiveTab::Holo => self.start_apply_holo(),
+                                ActiveTab::Scope => self.start_apply_scope(),
+                                ActiveTab::Sandbox => self.start_apply_sandbox(),
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        if secondary_button(ui, "btn_export", "Export .dgtex", !self.busy, Vec2::new(106.0, 32.0)) {
+                            let default_name = match self.tab {
+                                ActiveTab::Scope => "scope_reticle_custom.dgtex",
+                                ActiveTab::Holo => "dot_rifle_02.dgtex",
+                                ActiveTab::Sandbox => {
+                                    if self.sandbox_preview_kind == SandboxPreviewOptic::Scope {
+                                        "scope_reticle_sandbox.dgtex"
+                                    } else {
+                                        "dot_rifle_sandbox.dgtex"
+                                    }
+                                }
+                            };
+                            #[cfg(windows)]
+                            if let Some(p) = win_dialogs::save_dgtex_file(default_name) {
+                                self.start_export(p);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_left_column(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        let show_as_scope = match self.tab {
+            ActiveTab::Holo => false,
+            ActiveTab::Scope => true,
+            ActiveTab::Sandbox => self.sandbox_preview_kind == SandboxPreviewOptic::Scope,
+        };
+
+        if !show_as_scope {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Preview Sight").size(11.0).color(tp.text_tertiary));
+                ui.add_space(4.0);
+                segmented_control(
+                    ui,
+                    "optic_model_seg",
+                    &mut self.optic_model,
+                    &[
+                        (OpticModel::StiffTipDot, "Stiff Tip"),
+                        (OpticModel::EoTechHolo, "EOTech"),
+                        (OpticModel::PistolReflex, "Pistol"),
+                        (OpticModel::RifleDot01, "Rifle Dot"),
+                    ],
+                    26.0,
+                    false,
+                );
+            });
+
+            if self.tab == ActiveTab::Sandbox {
+                let mut dummy_tf = PngTransform::default();
+                draw_holo_stage(
+                    ui,
+                    &mut self.vp_cache,
+                    self.sandbox_holo_tex.as_ref(),
+                    self.optic_model,
+                    self.backdrop,
+                    self.sandbox_cfg.optic_scale,
+                    self.sandbox_cfg.brightness,
+                    &mut self.vp_toggles,
+                    false,
+                    &mut dummy_tf,
+                );
+            } else {
+                let has_custom_png = self.holo_cfg.style == HoloStyle::CustomPng && self.holo_custom_png.is_some();
+                draw_holo_stage(
+                    ui,
+                    &mut self.vp_cache,
+                    self.holo_preview_tex.as_ref(),
+                    self.optic_model,
+                    self.backdrop,
+                    self.holo_cfg.optic_scale,
+                    self.holo_cfg.brightness,
+                    &mut self.vp_toggles,
+                    has_custom_png,
+                    &mut self.holo_cfg.png_tf,
+                );
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Preview Sight").size(11.0).color(tp.text_tertiary));
+                ui.add_space(4.0);
+                segmented_control(
+                    ui,
+                    "scope_mag_seg",
+                    &mut self.scope_mag,
+                    &[
+                        (ScopeMagnification::Sniper8x, "8x Sniper"),
+                        (ScopeMagnification::Lpvo6x, "1–6x LPVO"),
+                        (ScopeMagnification::Acog4x, "4x ACOG"),
+                    ],
+                    26.0,
+                    false,
+                );
+            });
+
+            if self.tab == ActiveTab::Sandbox {
+                let mut dummy_tf = PngTransform::default();
+                draw_scope_stage(
+                    ui,
+                    &mut self.vp_cache,
+                    self.sandbox_scope_tex.as_ref(),
+                    self.scope_mag,
+                    self.backdrop,
+                    self.install_clear_glass,
+                    &mut self.vp_toggles,
+                    false,
+                    &mut dummy_tf,
+                );
+            } else {
+                let has_custom_png = self.cfg.style == ReticleStyle::CustomPng && self.custom_png.is_some();
+                draw_scope_stage(
+                    ui,
+                    &mut self.vp_cache,
+                    self.preview_tex.as_ref(),
+                    self.scope_mag,
+                    self.backdrop,
+                    self.install_clear_glass,
+                    &mut self.vp_toggles,
+                    has_custom_png,
+                    &mut self.cfg.png_tf,
+                );
+            }
+        }
+
+        segmented_control(
+            ui,
+            "backdrop_seg",
+            &mut self.backdrop,
+            &[
+                (Backdrop::Concrete, "Range Bay"),
+                (Backdrop::Daylight, "Vice Beach"),
+                (Backdrop::Sunset, "Leonida Sunset"),
+                (Backdrop::Night, "Night Street"),
+            ],
+            26.0,
+            false,
+        );
+    }
+
+    fn draw_settings_inspector(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+        surface_card(ui, "Theme & Appearance", Some(current_theme().label()), |ui| {
+            ui.label(
+                RichText::new("Pick a visual theme. Saved automatically across launches.")
+                    .size(11.0)
+                    .color(tp.text_tertiary),
+            );
+            ui.add_space(6.0);
+
+            for theme_opt in UiTheme::ALL {
+                let active = current_theme() == theme_opt;
+                let opt_pal = theme_opt.palette();
+                let w = ui.available_width();
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+                let hov = resp.hovered();
+                let p = ui.painter();
+                let fill = if active {
+                    lerp_color(tp.bg_input, tp.accent, 0.22)
+                } else if hov {
+                    tp.bg_input_hover
+                } else {
+                    tp.bg_input
+                };
+                p.rect_filled(r, CornerRadius::same(9), fill);
+                if active {
+                    p.rect_stroke(r, CornerRadius::same(9), Stroke::new(1.5_f32, tp.accent), StrokeKind::Inside);
+                }
+
+                // Live mini palette swatch preview circles (surface + accent)
+                let sw_c = Pos2::new(r.left() + 18.0, r.center().y);
+                p.circle_filled(sw_c, 9.5, opt_pal.bg_app);
+                p.circle_stroke(sw_c, 9.5, Stroke::new(1.0_f32, HAIRLINE));
+                p.circle_filled(Pos2::new(sw_c.x + 8.0, sw_c.y), 7.5, opt_pal.accent);
+
+                p.text(
+                    Pos2::new(r.left() + 40.0, r.center().y - 7.0),
+                    egui::Align2::LEFT_CENTER,
+                    theme_opt.label(),
+                    FontId::proportional(12.0),
+                    tp.text_primary,
+                );
+                p.text(
+                    Pos2::new(r.left() + 40.0, r.center().y + 8.0),
+                    egui::Align2::LEFT_CENTER,
+                    theme_opt.subtitle(),
+                    FontId::proportional(10.5),
+                    tp.text_tertiary,
+                );
+
+                if resp.clicked() && !active {
+                    self.settings.theme = theme_opt;
+                    set_theme(ui.ctx(), theme_opt);
+                    save_app_settings(&self.settings);
+                }
+                ui.add_space(4.0);
+            }
+        });
+
+        ui.add_space(8.0);
+
+        surface_card(ui, "Preferences & Trainer Plugin", None, |ui| {
+            if ios_switch_row(
+                ui,
+                "pref_default_3d",
+                "Start Viewport in 3D Mode",
+                Some("Off opens flat 2D alignment view on startup"),
+                &mut self.settings.default_3d,
+            ) {
+                self.vp_toggles.mode_3d = self.settings.default_3d;
+                save_app_settings(&self.settings);
+            }
+            hairline_sep(ui);
+            if ios_switch_row(
+                ui,
+                "pref_live_plugin",
+                "Install BesoOptics Live Trainer Plugin",
+                Some("Crash-safe v2.2 Menyoo & ASI color/scale/glow tuner (F9 / F11)"),
+                &mut self.settings.install_live_plugin,
+            ) {
+                save_app_settings(&self.settings);
+            }
+        });
+
+        ui.add_space(8.0);
+        if secondary_button(ui, "btn_close_settings", "Back to Optic Studio", true, Vec2::new(ui.available_width(), 30.0))
+        {
+            self.settings_open = false;
+        }
+    }
+
+    fn draw_sandbox_inspector(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+
+        surface_card(ui, "Crosshair Sandbox", Some("Custom Builder"), |ui| {
+            ui.label(RichText::new("Starter Templates").size(11.0).color(tp.text_secondary));
+            ui.add_space(3.0);
+            style_chip_grid(
+                ui,
+                "sb_templates",
+                &SandboxTemplate::ALL,
+                self.sandbox_tpl,
+                SandboxTemplate::label,
+                |tpl| {
+                    let prev_col = self.sandbox_cfg.color;
+                    self.sandbox_tpl = tpl;
+                    self.sandbox_cfg = SandboxConfig::from_template(tpl);
+                    if tpl == SandboxTemplate::BlankDraw {
+                        self.sandbox_cfg.color = prev_col;
+                        self.sandbox_draw_open = true;
+                    }
+                },
+            );
+
+            hairline_sep(ui);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "sb_save", "Save Preset", true, Vec2::new(92.0, 26.0)) {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::save_beso_preset("my_crosshair.beso") {
+                        match self.sandbox_cfg.save_to_file(&p) {
+                            Ok(()) => self.set_toast(STATUS_OK, format!("Saved {}", p.display()), false),
+                            Err(e) => self.set_toast(STATUS_ERR, e, false),
+                        }
+                    }
+                }
+                if secondary_button(ui, "sb_load", "Load Preset", true, Vec2::new(92.0, 26.0)) {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::pick_beso_preset() {
+                        match SandboxConfig::load_from_file(&p) {
+                            Ok(loaded) => {
+                                self.sandbox_cfg = loaded;
+                                self.set_toast(STATUS_OK, format!("Loaded {}", p.display()), false);
+                            }
+                            Err(e) => self.set_toast(STATUS_ERR, e, false),
+                        }
+                    }
+                }
+                if secondary_button(ui, "sb_png", "Export PNG", true, Vec2::new(90.0, 26.0)) {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::save_png_file("sandbox_crosshair.png") {
+                        let rgba = render_sandbox_scope_rgba(&self.sandbox_cfg, 512, false);
+                        match rgba.save(&p) {
+                            Ok(()) => self.set_toast(STATUS_OK, format!("Saved PNG -> {}", p.display()), false),
+                            Err(e) => self.set_toast(STATUS_ERR, format!("PNG export failed: {e}"), false),
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        surface_card(ui, "Target & Color", None, |ui| {
+            ui.label(RichText::new("Preview In 3D Viewport").size(11.0).color(tp.text_secondary));
+            ui.add_space(2.0);
+            segmented_control(
+                ui,
+                "sb_prev_kind",
+                &mut self.sandbox_preview_kind,
+                &[
+                    (SandboxPreviewOptic::Holo, "Red Dot / Holo Sight"),
+                    (SandboxPreviewOptic::Scope, "3D Sniper / Rifle Scope"),
+                ],
+                26.0,
+                false,
+            );
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Install Sandbox Crosshair On").size(11.0).color(tp.text_secondary));
+            ui.add_space(2.0);
+            if segmented_control(
+                ui,
+                "sb_apply_target",
+                &mut self.sandbox_target,
+                &[
+                    (SandboxTarget::RedDots, "Red Dots & Holos"),
+                    (SandboxTarget::Scopes, "All 3D Scopes"),
+                    (SandboxTarget::Both, "Both"),
+                ],
+                26.0,
+                false,
+            ) {
+                match self.sandbox_target {
+                    SandboxTarget::RedDots => self.sandbox_preview_kind = SandboxPreviewOptic::Holo,
+                    SandboxTarget::Scopes => self.sandbox_preview_kind = SandboxPreviewOptic::Scope,
+                    SandboxTarget::Both => {}
+                }
+            }
+
+            hairline_sep(ui);
+            swatch_picker(ui, "Color", &HOLO_SWATCHES, &mut self.sandbox_cfg.color);
+            ui.add_space(6.0);
+            hairline_slider(
+                ui,
+                "sb_scale",
+                "Size Inside Sight",
+                &mut self.sandbox_cfg.optic_scale,
+                1.00,
+                0.50..=2.50,
+                "x",
+            );
+            ui.add_space(4.0);
+            hairline_slider(
+                ui,
+                "sb_bright",
+                "Glow Brightness",
+                &mut self.sandbox_cfg.brightness,
+                1.15,
+                0.40..=2.00,
+                "x",
+            );
+            if matches!(self.sandbox_target, SandboxTarget::Scopes | SandboxTarget::Both)
+                || self.sandbox_preview_kind == SandboxPreviewOptic::Scope
+            {
+                ui.add_space(4.0);
+                ios_switch_row(
+                    ui,
+                    "sb_outline",
+                    "Dark Scope Outline",
+                    Some("Crisp dark border so bright reticles stay visible against daytime sky"),
+                    &mut self.sandbox_cfg.dark_outline,
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        surface_card(ui, "Crosshair Layers", None, |ui| {
+            // 1. Center Dot / Ring
+            ios_switch_row(ui, "sb_dot_on", "Center Dot / Ring", None, &mut self.sandbox_cfg.dot_enabled);
+            if self.sandbox_cfg.dot_enabled {
+                ui.add_space(4.0);
+                ios_switch_row(ui, "sb_dot_hol", "Hollow Center Ring", None, &mut self.sandbox_cfg.dot_hollow);
+                ui.add_space(4.0);
+                hairline_slider(ui, "sb_dot_r", "Center Radius", &mut self.sandbox_cfg.dot_radius, 2.4, 1.0..=16.0, "px");
+                if self.sandbox_cfg.dot_hollow {
+                    ui.add_space(4.0);
+                    hairline_slider(
+                        ui,
+                        "sb_dot_t",
+                        "Center Ring Width",
+                        &mut self.sandbox_cfg.dot_thickness,
+                        1.5,
+                        0.8..=4.5,
+                        "px",
+                    );
+                }
+            }
+
+            hairline_sep(ui);
+
+            // 2. Crosshair Arms
+            ui.label(RichText::new("Crosshair Arms").size(11.5).color(tp.text_primary));
+            ui.add_space(3.0);
+            segmented_control(
+                ui,
+                "sb_arms_mode",
+                &mut self.sandbox_cfg.arms_mode,
+                &[
+                    (ArmsMode::Off, "Off"),
+                    (ArmsMode::Cross4, "+ Cross"),
+                    (ArmsMode::TPost, "T-Post"),
+                    (ArmsMode::DiagonalX, "X-Diag"),
+                ],
+                25.0,
+                false,
+            );
+            if self.sandbox_cfg.arms_mode != ArmsMode::Off {
+                ui.add_space(5.0);
+                hairline_slider(ui, "sb_arm_l", "Arm Length", &mut self.sandbox_cfg.arm_length, 18.0, 4.0..=46.0, "px");
+                ui.add_space(4.0);
+                hairline_slider(ui, "sb_arm_g", "Center Gap", &mut self.sandbox_cfg.arm_gap, 6.5, 0.0..=28.0, "px");
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_arm_w",
+                    "Line Width",
+                    &mut self.sandbox_cfg.arm_thickness,
+                    1.7,
+                    0.7..=5.0,
+                    "px",
+                );
+                ui.add_space(4.0);
+                ios_switch_row(ui, "sb_arm_tap", "Pointed Tapered Tips", None, &mut self.sandbox_cfg.arm_taper);
+            }
+
+            hairline_sep(ui);
+
+            // 3. Outer Ring / Holo Brackets
+            ui.label(RichText::new("Outer Ring & Brackets").size(11.5).color(tp.text_primary));
+            ui.add_space(3.0);
+            segmented_control(
+                ui,
+                "sb_ring_mode",
+                &mut self.sandbox_cfg.ring_mode,
+                &[
+                    (RingMode::Off, "Off"),
+                    (RingMode::FullCircle, "Circle"),
+                    (RingMode::QuadArcs, "4 Arcs"),
+                    (RingMode::CornerBox, "Box"),
+                ],
+                25.0,
+                false,
+            );
+            if self.sandbox_cfg.ring_mode != RingMode::Off {
+                ui.add_space(5.0);
+                hairline_slider(
+                    ui,
+                    "sb_ring_r",
+                    "Ring Radius",
+                    &mut self.sandbox_cfg.ring_radius,
+                    25.0,
+                    10.0..=48.0,
+                    "px",
+                );
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_ring_w",
+                    "Ring Width",
+                    &mut self.sandbox_cfg.ring_thickness,
+                    1.7,
+                    0.7..=4.5,
+                    "px",
+                );
+                if self.sandbox_cfg.ring_mode == RingMode::QuadArcs {
+                    ui.add_space(4.0);
+                    hairline_slider(
+                        ui,
+                        "sb_ring_g",
+                        "Arc Gap",
+                        &mut self.sandbox_cfg.ring_gap_deg,
+                        24.0,
+                        10.0..=54.0,
+                        "°",
+                    );
+                }
+            }
+
+            hairline_sep(ui);
+
+            // 4. Chevron & BDC Holdover Dots
+            ios_switch_row(ui, "sb_chev_on", "Center Chevron (^)", None, &mut self.sandbox_cfg.chevron_enabled);
+            if self.sandbox_cfg.chevron_enabled {
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_chev_s",
+                    "Chevron Size",
+                    &mut self.sandbox_cfg.chevron_size,
+                    14.0,
+                    5.0..=24.0,
+                    "px",
+                );
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_chev_w",
+                    "Chevron Width",
+                    &mut self.sandbox_cfg.chevron_thickness,
+                    1.9,
+                    0.8..=4.5,
+                    "px",
+                );
+            }
+            ui.add_space(4.0);
+            let mut bdc_f = self.sandbox_cfg.bdc_dots as f32;
+            if hairline_slider(ui, "sb_bdc_n", "Drop Dots (BDC)", &mut bdc_f, 0.0, 0.0..=5.0, "") {
+                self.sandbox_cfg.bdc_dots = bdc_f.round().clamp(0.0, 5.0) as u8;
+            }
+            if self.sandbox_cfg.bdc_dots > 0 {
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_bdc_sp",
+                    "Drop Dot Spacing",
+                    &mut self.sandbox_cfg.bdc_spacing,
+                    7.5,
+                    5.0..=14.0,
+                    "px",
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        surface_card(ui, "Freehand Symmetry Pad", Some("Left=Draw · Right=Erase"), |ui| {
+            collapsible_section(ui, "sb_draw_acc", "Open Mirror Drawing Canvas", &mut self.sandbox_draw_open, |ui| {
+                segmented_control(
+                    ui,
+                    "sb_sym_mode",
+                    &mut self.sandbox_cfg.symmetry,
+                    &[
+                        (DrawSymmetry::FourWay, "4-Way"),
+                        (DrawSymmetry::Horizontal, "Mirror X"),
+                        (DrawSymmetry::EightWay, "8-Way"),
+                        (DrawSymmetry::Freehand, "Free"),
+                    ],
+                    24.0,
+                    false,
+                );
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    compact_segmented(
+                        ui,
+                        "sb_brush_mode",
+                        &mut self.sandbox_cfg.eraser,
+                        &[(false, "Brush"), (true, "Eraser")],
+                        66.0,
+                        25.0,
+                        false,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, "sb_clear_pad", "Clear Pad", true, Vec2::new(78.0, 25.0)) {
+                            self.sandbox_cfg.clear_canvas();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "sb_brush_r",
+                    "Brush Size",
+                    &mut self.sandbox_cfg.brush_radius,
+                    1.5,
+                    0.7..=4.2,
+                    "px",
+                );
+                ui.add_space(6.0);
+                draw_symmetry_canvas_widget(ui, &mut self.sandbox_cfg, &mut self.sandbox_last_drag);
+            });
+        });
+    }
+
+    fn draw_holo_inspector(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+        self.sync_holo_install_flags();
+
+        surface_card(ui, "Choose Reticle", None, |ui| {
+            style_chip_grid(ui, "holo_styles", &HoloStyle::ALL, self.holo_cfg.style, HoloStyle::label, |s| {
+                let prev_col = self.holo_cfg.color;
+                let prev_br = self.holo_cfg.brightness;
+                let prev_core = self.holo_cfg.hot_core;
+                let prev_os = self.holo_cfg.optic_scale;
+                let prev_tf = self.holo_cfg.png_tf;
+                let (p, r, d) = (
+                    self.holo_cfg.apply_pistol_holo,
+                    self.holo_cfg.apply_rifle_holo,
+                    self.holo_cfg.apply_red_dots,
+                );
+                self.holo_cfg = HoloConfig::preset(s);
+                self.holo_cfg.color = prev_col;
+                self.holo_cfg.brightness = prev_br;
+                self.holo_cfg.hot_core = prev_core;
+                self.holo_cfg.optic_scale = prev_os;
+                self.holo_cfg.apply_pistol_holo = p;
+                self.holo_cfg.apply_rifle_holo = r;
+                self.holo_cfg.apply_red_dots = d;
+                self.holo_cfg.png_tf = prev_tf;
+                if s == HoloStyle::CustomPng && self.holo_install_mode == HoloInstallMode::LiveSixPack {
+                    self.holo_install_mode = HoloInstallMode::AllSights;
+                }
+            });
+
+            hairline_sep(ui);
+            ui.label(RichText::new("Install On").size(11.0).color(tp.text_secondary));
+            ui.add_space(3.0);
+            if self.holo_cfg.style == HoloStyle::CustomPng {
+                segmented_control(
+                    ui,
+                    "holo_install_mode_png",
+                    &mut self.holo_install_mode,
+                    &[
+                        (HoloInstallMode::AllSights, "All Red Dots & Holos"),
+                        (HoloInstallMode::PickSights, "Pick Sights"),
+                    ],
+                    26.0,
+                    false,
+                );
+            } else {
+                segmented_control(
+                    ui,
+                    "holo_install_mode_all",
+                    &mut self.holo_install_mode,
+                    &[
+                        (HoloInstallMode::AllSights, "All Sights"),
+                        (HoloInstallMode::LiveSixPack, "6-Shape Pack"),
+                        (HoloInstallMode::PickSights, "Pick Sights"),
+                    ],
+                    26.0,
+                    false,
+                );
+            }
+
+            ui.add_space(4.0);
+            match self.holo_install_mode {
+                HoloInstallMode::AllSights => {
+                    ui.label(
+                        RichText::new("Applies this reticle to every pistol & rifle red-dot and holo sight.")
+                            .size(10.5)
+                            .color(tp.text_tertiary),
+                    );
+                }
+                HoloInstallMode::LiveSixPack => {
+                    ui.label(
+                        RichText::new("Puts a unique shape on each sight slot across the Gun Store.")
+                            .size(10.5)
+                            .color(tp.text_tertiary),
+                    );
+                }
+                HoloInstallMode::PickSights => {
+                    ui.add_space(2.0);
+                    ios_switch_row(ui, "h_t_pi", "Pistol Holo", None, &mut self.holo_cfg.apply_pistol_holo);
+                    ui.add_space(2.0);
+                    ios_switch_row(ui, "h_t_ri", "Rifle Holos", None, &mut self.holo_cfg.apply_rifle_holo);
+                    ui.add_space(2.0);
+                    ios_switch_row(ui, "h_t_rd", "Red-Dot Sights", None, &mut self.holo_cfg.apply_red_dots);
+                }
+            }
+        });
+
+        self.sync_holo_install_flags();
+        ui.add_space(8.0);
+
+        let proj_pct =
+            (projected_reticle_fraction(self.optic_model.vanilla_reticle_scale(), self.holo_cfg.optic_scale) * 100.0)
+                .round() as i32;
+        let badge = format!("{proj_pct}% of lens");
+        surface_card(ui, "Size & Color", Some(&badge), |ui| {
+            hairline_slider(
+                ui,
+                "holo_optic_scale",
+                "Size Inside Sight",
+                &mut self.holo_cfg.optic_scale,
+                1.00,
+                0.50..=3.00,
+                "x",
+            );
+            ui.add_space(6.0);
+            swatch_picker(ui, "Color", &HOLO_SWATCHES, &mut self.holo_cfg.color);
+            ui.add_space(6.0);
+            hairline_slider(ui, "h_bright", "Glow Brightness", &mut self.holo_cfg.brightness, 1.00, 0.40..=2.00, "x");
+            ui.add_space(4.0);
+            ios_switch_row(ui, "h_core", "Bright Center Core", None, &mut self.holo_cfg.hot_core);
+
+            if self.wsp_source_path.is_none() {
+                hairline_sep(ui);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Select vanilla weapon_surface_presets.zmt for color & size")
+                            .size(10.5)
+                            .color(STATUS_WARN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, "btn_zmt", "Select .zmt", true, Vec2::new(84.0, 24.0)) {
+                            #[cfg(windows)]
+                            if let Some(p) = win_dialogs::pick_zmt_file() {
+                                self.wsp_source_path = Some(p.clone());
+                                self.set_toast(STATUS_OK, format!("Selected {}", p.display()), false);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+
+        ui.add_space(8.0);
+
+        if self.holo_cfg.style == HoloStyle::CustomPng {
+            let png_name = self.holo_custom_png_name.clone();
+            let png_dims = self.holo_custom_png.as_ref().map(|i| i.dimensions());
+            let mut pick_clicked = false;
+            surface_card(ui, "Custom Image", None, |ui| {
+                if png_drop_strip(
+                    ui,
+                    "holo_drop_strip",
+                    self.holo_custom_png_thumb.as_ref(),
+                    png_name.as_deref(),
+                    png_dims,
+                ) {
+                    pick_clicked = true;
+                }
+                if self.holo_custom_png.is_some() {
+                    ui.add_space(8.0);
+                    draw_png_transform_section(
+                        ui,
+                        "holo_png",
+                        &mut self.holo_cfg.png_tf,
+                        self.holo_custom_png.as_ref(),
+                        0.88,
+                        &mut self.holo_crop_open,
+                    );
+                }
+            });
+            if pick_clicked {
+                #[cfg(windows)]
+                if let Some(path) = win_dialogs::pick_png_file() {
+                    let ctx = ui.ctx().clone();
+                    self.load_png_from_path(&ctx, path);
+                }
+            }
+        } else {
+            surface_card(ui, "Shape Details", None, |ui| {
+                hairline_slider(ui, "h_size", "Shape Scale", &mut self.holo_cfg.size, 1.00, 0.55..=1.45, "x");
+                if self.holo_cfg.style != HoloStyle::CleanDot {
+                    ui.add_space(4.0);
+                    hairline_slider(ui, "h_thick", "Line Width", &mut self.holo_cfg.thickness, 1.00, 0.60..=2.00, "x");
+                }
+                ui.add_space(4.0);
+                let (def_dot, dot_range) = if self.holo_cfg.style == HoloStyle::CleanDot {
+                    (1.35, 0.35..=2.00)
+                } else {
+                    (1.00, 0.0..=2.00)
+                };
+                hairline_slider(ui, "h_dot", "Center Dot", &mut self.holo_cfg.dot_size, def_dot, dot_range, "x");
+            });
+        }
+    }
+
+    fn draw_scope_inspector(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+        surface_card(ui, "Choose Scope Reticle", Some("All Magnified Scopes"), |ui| {
+            style_chip_grid(ui, "scope_styles", &ReticleStyle::ALL, self.cfg.style, ReticleStyle::label, |s| {
+                if s == ReticleStyle::CustomPng {
+                    self.cfg.style = ReticleStyle::CustomPng;
+                } else {
+                    self.cfg = ReticleConfig::preset(s);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Applies to all magnified scopes in GTA VI (Sniper, Marksman, ACOG & LPVO).")
+                    .size(10.5)
+                    .color(tp.text_tertiary),
+            );
+        });
+
+        ui.add_space(8.0);
+
+        if self.cfg.style == ReticleStyle::CustomPng {
+            let png_name = self.custom_png_name.clone();
+            let png_dims = self.custom_png.as_ref().map(|i| i.dimensions());
+            let mut pick_clicked = false;
+            surface_card(ui, "Custom Image", None, |ui| {
+                if png_drop_strip(
+                    ui,
+                    "scope_drop_strip",
+                    self.custom_png_thumb.as_ref(),
+                    png_name.as_deref(),
+                    png_dims,
+                ) {
+                    pick_clicked = true;
+                }
+                if self.custom_png.is_some() {
+                    ui.add_space(8.0);
+                    draw_png_transform_section(
+                        ui,
+                        "scope_png",
+                        &mut self.cfg.png_tf,
+                        self.custom_png.as_ref(),
+                        0.85,
+                        &mut self.scope_crop_open,
+                    );
+                }
+            });
+            if pick_clicked {
+                #[cfg(windows)]
+                if let Some(path) = win_dialogs::pick_png_file() {
+                    let ctx = ui.ctx().clone();
+                    self.load_png_from_path(&ctx, path);
+                }
+            }
+        } else {
+            let preset_def = ReticleConfig::preset(self.cfg.style);
+            surface_card(ui, "Customize Reticle", None, |ui| {
+                swatch_picker(ui, "Color", &SCOPE_SWATCHES, &mut self.cfg.illum_color);
+                ui.add_space(6.0);
+                ios_switch_row(
+                    ui,
+                    "s_full_il",
+                    "Glow Entire Crosshair",
+                    Some("Off keeps etched black lines with a glowing center"),
+                    &mut self.cfg.full_illuminated,
+                );
+                ui.add_space(6.0);
+                hairline_slider(
+                    ui,
+                    "s_thick",
+                    "Line Width",
+                    &mut self.cfg.thickness,
+                    preset_def.thickness,
+                    0.60..=2.20,
+                    "x",
+                );
+                ui.add_space(4.0);
+                hairline_slider(
+                    ui,
+                    "s_center",
+                    "Center Size",
+                    &mut self.cfg.center_size,
+                    preset_def.center_size,
+                    0.50..=2.00,
+                    "x",
+                );
+                ui.add_space(4.0);
+                hairline_slider(ui, "s_scale", "Overall Scale", &mut self.cfg.scale, 1.00, 0.70..=1.50, "x");
+                if !matches!(self.cfg.style, ReticleStyle::AcogBdc | ReticleStyle::SvdSniper) {
+                    ui.add_space(4.0);
+                    hairline_slider(
+                        ui,
+                        "s_gap",
+                        "Center Gap",
+                        &mut self.cfg.center_gap,
+                        preset_def.center_gap,
+                        0.0..=40.0,
+                        "px",
+                    );
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+
+        surface_card(ui, "Scope Extras", None, |ui| {
+            ios_switch_row(
+                ui,
+                "s_clear",
+                "Clear Lens Glass",
+                Some("Removes vanilla dirt and frost from scope glass"),
+                &mut self.install_clear_glass,
+            );
+            hairline_sep(ui);
+            ios_switch_row(
+                ui,
+                "s_brands",
+                "Real-Brand Markings",
+                Some("Adds EOTech & Vortex markings to 3D optic housings"),
+                &mut self.install_real_brands,
+            );
+        });
+    }
+
+    fn draw_runner_card(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+        let runner_path = Path::new(self.runner_dir.trim());
+        let installed = installed_dgtex_count(runner_path);
+        let badge = if installed > 0 {
+            format!("{installed} active")
+        } else {
+            "Default".into()
+        };
+
+        surface_card(ui, "Game Folder", Some(&badge), |ui| {
+            if !self.detected_ports.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    let ports = self.detected_ports.clone();
+                    for port in ports {
+                        let active = Path::new(self.runner_dir.trim()) == port.path;
+                        let galley =
+                            ui.painter().layout_no_wrap(port.name.clone(), FontId::proportional(11.0), Color32::WHITE);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 23.0), Sense::click());
+                        let fill = if active {
+                            tp.accent
+                        } else if resp.hovered() {
+                            tp.bg_input_hover
+                        } else {
+                            tp.bg_input
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(6), fill);
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &port.name,
+                            FontId::proportional(11.0),
+                            if active { Color32::WHITE } else { tp.text_secondary },
+                        );
+                        if resp.clicked() {
+                            if self.wsp_source_path.is_none() {
+                                self.wsp_source_path = find_vanilla_wsp(&port.path);
+                            }
+                            self.runner_dir = port.path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.runner_dir)
+                    .desired_width(ui.available_width() - 82.0)
+                    .hint_text(r"C:\Users\You\AppData\Local\VODKA");
+                if ui.add(edit).changed() && self.wsp_source_path.is_none() {
+                    self.wsp_source_path = find_vanilla_wsp(Path::new(self.runner_dir.trim()));
+                }
+                if secondary_button(ui, "btn_runner_browse", "Browse", true, Vec2::new(72.0, 24.0)) {
+                    #[cfg(windows)]
+                    if let Some(dir) = win_dialogs::pick_runner_folder() {
+                        if self.wsp_source_path.is_none() {
+                            self.wsp_source_path = find_vanilla_wsp(&dir);
+                        }
+                        self.runner_dir = dir.to_string_lossy().into_owned();
+                    }
+                }
+            });
+
+            if self.detected_ports.len() > 1 {
+                ui.add_space(6.0);
+                ios_switch_row(
+                    ui,
+                    "apply_all_ports",
+                    "Sync All Detected Ports",
+                    Some("Installs to VODKA, Tequila, and other detected ports together"),
+                    &mut self.apply_all_ports,
+                );
+            }
+
+            ui.add_space(5.0);
+            let runner_path = Path::new(self.runner_dir.trim());
+            let has_tex = has_texture_loader(runner_path);
+            let has_vfs = has_vfs_loader(runner_path);
+            let xinput_off = runner_path.join("xinput1_4.dll.off").is_file()
+                && !runner_path.join("xinput1_4.dll").is_file();
+            let (col, msg) = if !runner_path.is_dir() {
+                (STATUS_ERR, "Game folder not found")
+            } else if xinput_off {
+                (STATUS_WARN, "xinput1_4.dll is disabled (.off)")
+            } else if has_tex && has_vfs {
+                (STATUS_OK, "Ready to install")
+            } else if has_tex {
+                (STATUS_OK, "Texture loader ready (add vise-vfs.asi for color & size)")
+            } else {
+                (STATUS_WARN, "Install VISE or texswap.asi in game folder")
+            };
+            ui.label(RichText::new(msg).size(11.0).color(col));
+        });
+    }
+}
+
+impl eframe::App for BesoOpticsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.worker_rx {
+            if let Ok(done) = rx.try_recv() {
+                self.busy = false;
+                self.worker_rx = None;
+                match done {
+                    WorkerDone::Applied { summary, elapsed_ms } => {
+                        self.set_toast(STATUS_OK, format!("{summary} ({elapsed_ms} ms)"), false);
+                    }
+                    WorkerDone::Exported { path, elapsed_ms } => {
+                        self.set_toast(
+                            STATUS_OK,
+                            format!("Exported in {elapsed_ms} ms -> {}", path.display()),
+                            false,
+                        );
+                    }
+                    WorkerDone::Failed(err) => self.set_toast(STATUS_ERR, err, false),
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.into_iter().next() {
+            let ext = first
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "zmt" {
+                self.wsp_source_path = Some(first.clone());
+                self.tab = ActiveTab::Holo;
+                self.set_toast(STATUS_OK, format!("Loaded {}", first.display()), false);
+            } else if ext == "beso" {
+                match SandboxConfig::load_from_file(&first) {
+                    Ok(loaded) => {
+                        self.sandbox_cfg = loaded;
+                        self.tab = ActiveTab::Sandbox;
+                        self.set_toast(STATUS_OK, format!("Loaded preset {}", first.display()), false);
+                    }
+                    Err(e) => self.set_toast(STATUS_ERR, e, false),
+                }
+            } else {
+                let ctx_clone = ctx.clone();
+                self.load_png_from_path(&ctx_clone, first);
+            }
+        }
+
+        self.refresh_previews_if_needed(ctx);
+        self.draw_header(ctx);
+        self.draw_footer(ctx);
+
+        let tp = pal();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin::symmetric(20, 8)))
+            .show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        self.draw_left_column(ui);
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("right_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .show(&mut cols[1], |ui| {
+                            if self.settings_open {
+                                self.draw_settings_inspector(ui);
+                            } else {
+                                match self.tab {
+                                    ActiveTab::Holo => self.draw_holo_inspector(ui),
+                                    ActiveTab::Scope => self.draw_scope_inspector(ui),
+                                    ActiveTab::Sandbox => self.draw_sandbox_inspector(ui),
+                                }
+                            }
+                            ui.add_space(8.0);
+                            self.draw_runner_card(ui);
+                            ui.add_space(10.0);
+                        });
+                });
+            });
+
+        let toast_visible = self
+            .toast
+            .as_ref()
+            .map(|t| t.sticky || t.created_at.elapsed().as_secs_f32() < 4.0)
+            .unwrap_or(false);
+        let toast_anim = ctx.animate_bool_with_time(Id::new("beso_toast_vis"), toast_visible, ANIM_SECS);
+        if let Some(t) = &self.toast {
+            paint_toast(ctx, t.color, &t.text, toast_anim);
+            if toast_visible || toast_anim > 0.01 {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn deploy_scope_image_to_runners(
+    reticle_img: &RgbaImage,
+    runners: &[PathBuf],
+    presets_dir: &Path,
+    install_glass: bool,
+    install_brands: bool,
+) -> Result<String, String> {
+    let reticle_bytes = dgtex::encode_scope_reticle_dgtex(reticle_img);
+    let mut total_ports = 0usize;
+
+    for runner in runners {
+        let target_dir = runner.join("mods").join("textures").join("custom-optics");
+        fs::create_dir_all(&target_dir).map_err(|e| format!("Failed creating target dir: {e}"))?;
+
+        if let Ok(rd) = fs::read_dir(&target_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.ends_with(".dgtex") && !ALL_HOLO_FILENAMES.contains(&name) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        fs::write(target_dir.join("scope_reticle_custom.dgtex"), &reticle_bytes)
+            .map_err(|e| format!("Failed writing scope reticle: {e}"))?;
+
+        if install_glass {
+            let src = presets_dir.join("optional_clear_glass").join("scope_glass_crystal_clear.dgtex");
+            if src.is_file() {
+                let _ = fs::copy(&src, target_dir.join("scope_glass_crystal_clear.dgtex"));
+            }
+        }
+        if install_brands {
+            let brands_dir = presets_dir.join("optional_real_brands");
+            if let Ok(rd) = fs::read_dir(&brands_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("dgtex") {
+                        if let Some(name) = p.file_name() {
+                            let _ = fs::copy(&p, target_dir.join(name));
+                        }
+                    }
+                }
+            }
+        }
+        total_ports += 1;
+    }
+
+    Ok(format!("Updated all scopes on {total_ports} port(s)"))
+}
+
+fn deploy_holo_files_to_runners(
+    encoded_files: &[(&'static str, Vec<u8>)],
+    cfg: &HoloConfig,
+    runners: &[PathBuf],
+    presets_dir: &Path,
+    wsp_src: Option<&Path>,
+    deploy_live: bool,
+) -> Result<String, String> {
+    let patched_wsp = if let Some(src_path) = wsp_src {
+        let vanilla_bytes = fs::read(src_path).map_err(|e| format!("Failed reading {}: {e}", src_path.display()))?;
+        let patched = patch_weapon_surface_presets(
+            &vanilla_bytes,
+            cfg.color,
+            cfg.hot_core,
+            cfg.brightness,
+            cfg.optic_scale,
+        )?;
+        Some((vanilla_bytes, patched))
+    } else {
+        None
+    };
+
+    let live_src = presets_dir.join("live").join("CustomOpticsLive.asi");
+    for runner in runners {
+        let target_tex_dir = runner.join("mods").join("textures").join("custom-optics");
+        fs::create_dir_all(&target_tex_dir).map_err(|e| format!("Failed creating texture dir: {e}"))?;
+
+        for name in ALL_HOLO_FILENAMES {
+            let p = target_tex_dir.join(name);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        for (filename, bytes) in encoded_files {
+            fs::write(target_tex_dir.join(filename), bytes).map_err(|e| format!("Failed writing {filename}: {e}"))?;
+        }
+
+        if deploy_live && live_src.is_file() {
+            let menyoo_plugins = runner.join("menyooStuff").join("plugins");
+            if menyoo_plugins.is_dir() {
+                let _ = fs::copy(&live_src, menyoo_plugins.join("CustomOpticsLive.dll"));
+            } else {
+                let plugins_dir = runner.join("plugins");
+                if plugins_dir.is_dir() || runner.join("xinput1_4.dll").is_file() {
+                    let _ = fs::create_dir_all(&plugins_dir);
+                    let _ = fs::copy(&live_src, plugins_dir.join("CustomOpticsLive.asi"));
+                } else if runner.join("scripts").is_dir() {
+                    let _ = fs::copy(&live_src, runner.join("scripts").join("CustomOpticsLive.asi"));
+                }
+            }
+        } else if !deploy_live {
+            for p in [
+                runner.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll"),
+                runner.join("plugins").join("CustomOpticsLive.asi"),
+                runner.join("scripts").join("CustomOpticsLive.asi"),
+            ] {
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
+        let _ = write_live_ini(runner, cfg);
+
+        if let Some((vanilla_bytes, patched)) = &patched_wsp {
+            let target_wsp_dir = runner.join("mods").join("platform").join("data");
+            fs::create_dir_all(&target_wsp_dir).map_err(|e| format!("Failed creating VFS data dir: {e}"))?;
+            let backup = target_wsp_dir.join("weapon_surface_presets.zmt.vanilla");
+            if !backup.is_file() {
+                let _ = fs::write(&backup, vanilla_bytes);
+            }
+            fs::write(target_wsp_dir.join("weapon_surface_presets.zmt"), patched)
+                .map_err(|e| format!("Failed writing weapon_surface_presets.zmt: {e}"))?;
+        }
+    }
+
+    let zmt_note = if patched_wsp.is_some() {
+        format!("Color + {:.2}x size", cfg.optic_scale)
+    } else {
+        "Shape only".into()
+    };
+    Ok(format!(
+        "Applied {} red-dot/holo sight(s) to {} port(s) · {zmt_note}",
+        encoded_files.len(),
+        runners.len()
+    ))
+}
+
+fn style_chip_grid<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    all: &[T],
+    current: T,
+    label_fn: fn(T) -> &'static str,
+    mut on_select: impl FnMut(T),
+) {
+    let tp = pal();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (i, &item) in all.iter().enumerate() {
+            let active = item == current;
+            let text = label_fn(item);
+            let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(11.5), Color32::WHITE);
+            let w = (galley.size().x + 18.0).max(68.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 27.0), Sense::click());
+            let sel_t = ui.ctx().animate_bool_with_time(Id::new((id_salt, i)), active, ANIM_SECS);
+            let fill = if active {
+                lerp_color(tp.bg_input, tp.accent, sel_t)
+            } else if resp.hovered() {
+                tp.bg_input_hover
+            } else {
+                tp.bg_input
+            };
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(7), fill);
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(11.5),
+                lerp_color(tp.text_secondary, Color32::WHITE, sel_t.max(if resp.hovered() { 0.4 } else { 0.0 })),
+            );
+            if resp.clicked() && !active {
+                on_select(item);
+            }
+        }
+    });
+}
+
+fn draw_png_transform_section(
+    ui: &mut egui::Ui,
+    prefix: &str,
+    tf: &mut PngTransform,
+    src: Option<&RgbaImage>,
+    default_scale: f32,
+    crop_open: &mut bool,
+) {
+    hairline_slider(ui, &format!("{prefix}_sc"), "Image Zoom", &mut tf.scale, default_scale, 0.15..=3.0, "x");
+    ui.add_space(4.0);
+    hairline_slider(ui, &format!("{prefix}_ox"), "Move Left / Right", &mut tf.offset_x, 0.0, -0.50..=0.50, "");
+    ui.add_space(4.0);
+    hairline_slider(ui, &format!("{prefix}_oy"), "Move Up / Down", &mut tf.offset_y, 0.0, -0.50..=0.50, "");
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if secondary_button(ui, &format!("{prefix}_auto"), "Auto-Crop & Center", true, Vec2::new(126.0, 26.0)) {
+            if let Some(img) = src {
+                *tf = auto_crop_transform(img, tf.bg_cutoff, default_scale);
+            }
+        }
+        if secondary_button(ui, &format!("{prefix}_rst"), "Reset", true, Vec2::new(62.0, 26.0)) {
+            *tf = PngTransform {
+                scale: default_scale,
+                ..Default::default()
+            };
+        }
+    });
+
+    ui.add_space(6.0);
+    collapsible_section(ui, &format!("{prefix}_crop_acc"), "Crop Edges & Background Cleanup", crop_open, |ui| {
+        ui.columns(2, |cols| {
+            hairline_slider(&mut cols[0], &format!("{prefix}_cl"), "Left", &mut tf.crop_l, 0.0, 0.0..=0.90, "");
+            hairline_slider(&mut cols[1], &format!("{prefix}_cr"), "Right", &mut tf.crop_r, 0.0, 0.0..=0.90, "");
+        });
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            hairline_slider(&mut cols[0], &format!("{prefix}_ct"), "Top", &mut tf.crop_t, 0.0, 0.0..=0.90, "");
+            hairline_slider(&mut cols[1], &format!("{prefix}_cb"), "Bottom", &mut tf.crop_b, 0.0, 0.0..=0.90, "");
+        });
+        ui.add_space(4.0);
+        let mut cut_f = tf.bg_cutoff as f32;
+        hairline_slider(ui, &format!("{prefix}_bg"), "Background Cutoff", &mut cut_f, 0.0, 0.0..=128.0, "");
+        tf.bg_cutoff = cut_f.round().clamp(0.0, 128.0) as u8;
+    });
+}
+
+fn settings_file_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("BesoOptics");
+        let _ = fs::create_dir_all(&dir);
+        return dir.join("settings.ini");
+    }
+    PathBuf::from("besooptics-settings.ini")
+}
+
+fn load_app_settings() -> AppSettings {
+    let mut s = AppSettings::default();
+    if let Ok(txt) = fs::read_to_string(settings_file_path()) {
+        for line in txt.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                match k.trim() {
+                    "theme" => s.theme = UiTheme::from_key(v),
+                    "default_3d" => s.default_3d = v.trim() != "0",
+                    "install_live_plugin" => s.install_live_plugin = v.trim() != "0",
+                    _ => {}
+                }
+            }
+        }
+    }
+    s
+}
+
+fn save_app_settings(s: &AppSettings) {
+    let txt = format!(
+        "theme={}\ndefault_3d={}\ninstall_live_plugin={}\n",
+        s.theme.key(),
+        s.default_3d as u8,
+        s.install_live_plugin as u8,
+    );
+    let _ = fs::write(settings_file_path(), txt);
+}
+
+fn detect_all_runners() -> Vec<DetectedPort> {
+    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        candidates.push(("VODKA", base.join("VODKA")));
+        candidates.push(("VODKA", base.join(r"Programs\VODKA")));
+        candidates.push(("Tequila", base.join("Tequila")));
+        candidates.push(("Victory", base.join("Victory")));
+        candidates.push(("LARP", base.join("larp")));
+        candidates.push(("Darner", base.join("darner")));
+    }
+    for drive in ["C", "D", "E", "A", "B"] {
+        for (label, sub) in [
+            ("Tequila", "Games\\Tequila"),
+            ("Tequila", "Tequila"),
+            ("VODKA", "Games\\VODKA"),
+            ("Victory", "Games\\Victory"),
+        ] {
+            candidates.push((label, PathBuf::from(format!("{drive}:\\{sub}"))));
+        }
+    }
+
+    let mut found: Vec<DetectedPort> = Vec::new();
+    for (label, p) in candidates {
+        if (p.join("mods").is_dir() || p.join("plugins").is_dir() || p.join("menyooStuff").is_dir())
+            && !found.iter().any(|x| x.path == p)
+        {
+            found.push(DetectedPort {
+                name: label.into(),
+                path: p,
+            });
+        }
+    }
+    found
+}
+
+fn locate_presets_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let adjacent = dir.join("presets");
+            if adjacent.is_dir() {
+                return adjacent;
+            }
+            let dev = dir.join("..").join("..").join("..").join("release-files").join("presets");
+            if dev.is_dir() {
+                return dev;
+            }
+        }
+    }
+    PathBuf::from("presets")
+}
+
+fn has_texture_loader(runner: &Path) -> bool {
+    runner.join("plugins").join("vise-textures.asi").is_file()
+        || runner.join("plugins").join("texswap.asi").is_file()
+        || runner.join("mods").join("texswap.asi").is_file()
+        || runner.join("scripts").join("texswap.asi").is_file()
+}
+
+fn has_vfs_loader(runner: &Path) -> bool {
+    runner.join("plugins").join("vise-vfs.asi").is_file()
+}
+
+fn installed_dgtex_count(runner: &Path) -> usize {
+    let dir = runner.join("mods").join("textures").join("custom-optics");
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dgtex"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("BesoOptics — GTA VI 3D Scope, Holo & Crosshair Studio")
+            .with_inner_size([1040.0, 660.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(logo::build_window_icon())
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "BesoOptics",
+        options,
+        Box::new(|cc| Ok(Box::new(BesoOpticsApp::new(cc)))),
+    )
+}
