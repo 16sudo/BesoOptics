@@ -15,7 +15,7 @@ Grab `BesoOptics-v2.2.0.zip` from the [Releases](../../releases) page. Everythin
 ## Requirements
 
 - A GTA VI PC runner (VODKA, Tequila, Victory, LARP, etc.)
-- VISE installed in your runner folder:
+- [VISE](https://github.com/letilav0/VISE) installed in your runner folder:
   - `plugins\vise-textures.asi` for custom scope and holo textures
   - `plugins\vise-vfs.asi` for custom RGB colors and optical scaling
 

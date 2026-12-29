@@ -6,7 +6,7 @@ The archive is self-contained. Keep `BesoOptics.exe` next to the `presets` folde
 
 ## Requirements
 
-- A GTA VI PC runner (VODKA, Tequila, Victory, LARP, etc.) with VISE installed:
+- A GTA VI PC runner (VODKA, Tequila, Victory, LARP, etc.) with [VISE](https://github.com/letilav0/VISE) installed:
   - `plugins\vise-textures.asi` loads custom scopes, holo masks, clear glass, and housing markings.
   - `plugins\vise-vfs.asi` loads custom RGB colors and in-game optical scale.
 

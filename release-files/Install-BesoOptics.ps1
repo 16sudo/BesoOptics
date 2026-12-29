@@ -142,7 +142,7 @@ $hasTexLoader = (Test-Path (Join-Path $RunnerDir "plugins\vise-textures.asi")) -
 if (-not $hasTexLoader) {
     Write-Host ""
     Write-Host "[Note] vise-textures.asi / texswap.asi was not found in $RunnerDir." -ForegroundColor Yellow
-    Write-Host "       Install VISE (includes vise-textures.asi) so GTA VI loads mods\textures\*.dgtex." -ForegroundColor Yellow
+    Write-Host "       Install VISE: https://github.com/letilav0/VISE (includes vise-textures.asi) so GTA VI loads mods\textures\*.dgtex." -ForegroundColor Yellow
 }
 
 Write-Host ""
