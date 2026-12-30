@@ -27,6 +27,8 @@ pub struct GlSceneParams {
     pub backdrop: Backdrop,
     pub yaw_rad: f32,
     pub pitch_rad: f32,
+    pub gun_yaw_rad: f32,
+    pub gun_pitch_rad: f32,
     pub cam_zoom: f32,
     /// Fraction of the inner lens diameter occupied by the full reticle UV (`[0..1]`), e.g. `1/3.0 = 0.3333`.
     /// For 3D sniper scopes (`is_magnified_scope == true`), this is `1.0 / 0.70` so the `0.15..0.85` crop fills the lens 1:1.
@@ -123,9 +125,23 @@ impl GlOpticRenderer {
             let base_eye_to_lens = ap_ry.max(ap_rx) / (desired_screen_frac * 0.5 * tan_half);
             let orbit_dist = (base_eye_to_lens + z_lens) / params.cam_zoom.clamp(0.55, 2.8);
 
-            let (sy, cy) = params.yaw_rad.sin_cos();
-            let (sp, cp) = params.pitch_rad.sin_cos();
+            // Camera orbits by user inspection angle + subtle cheek-weld flex during recoil/sway
+            let cam_yaw = params.yaw_rad + params.gun_yaw_rad * 0.28;
+            let cam_pitch = params.pitch_rad + params.gun_pitch_rad * 0.32;
+            let (sy, cy) = cam_yaw.sin_cos();
+            let (sp, cp) = cam_pitch.sin_cos();
             let cam_pos = [orbit_dist * cp * sy, orbit_dist * sp, orbit_dist * cp * cy];
+
+            // Optical center ray through the lens center `(0, 0, z_lens)` for damped collimated parallax
+            let c_dx = -cam_pos[0];
+            let c_dy = -cam_pos[1];
+            let c_dz = (z_lens - cam_pos[2]).min(-0.15);
+            let center_ang = [c_dx / (-c_dz), c_dy / (-c_dz)];
+            // Damped parallax factor: keeps reticle & target locked together while drifting subtly across the glass
+            // (at ±2° orbit the dot stays near center; at ±18–22° it reaches the inner bezel and clips naturally).
+            let parallax_k: f32 = if is_scope { 0.16 } else { 0.22 };
+            // Gun barrel movement (Sway & Fire recoil) shifts world/target off the bore axis while reticle stays centered
+            let gun_aim = [params.gun_yaw_rad * 0.36, params.gun_pitch_rad * 0.36];
 
             let view = mat4_look_at(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
             let proj = mat4_perspective(fov_y, 1.0, 0.05, 80.0);
@@ -156,6 +172,9 @@ impl GlOpticRenderer {
             gl.use_program(Some(res.bg_prog));
             set_mat4(gl, res.bg_prog, "u_inv_vp", &inv_view_proj);
             set_vec3(gl, res.bg_prog, "u_cam_pos", cam_pos);
+            set_vec2(gl, res.bg_prog, "u_center_ang", center_ang);
+            set_f32(gl, res.bg_prog, "u_parallax_k", parallax_k);
+            set_vec2(gl, res.bg_prog, "u_gun_aim", gun_aim);
             set_i32(gl, res.bg_prog, "u_env", env_code);
             set_i32(gl, res.bg_prog, "u_show_target", if params.show_target { 1 } else { 0 });
             set_f32(gl, res.bg_prog, "u_target_scale", params.target_scale);
@@ -190,6 +209,8 @@ impl GlOpticRenderer {
             gl.use_program(Some(res.lens_prog));
             set_mat4(gl, res.lens_prog, "u_vp", &view_proj);
             set_vec3(gl, res.lens_prog, "u_cam_pos", cam_pos);
+            set_vec2(gl, res.lens_prog, "u_center_ang", center_ang);
+            set_f32(gl, res.lens_prog, "u_parallax_k", parallax_k);
             set_i32(gl, res.lens_prog, "u_env", env_code);
             set_i32(gl, res.lens_prog, "u_is_holo", if params.is_holo_emissive { 1 } else { 0 });
             set_i32(gl, res.lens_prog, "u_clear_glass", if params.clear_glass { 1 } else { 0 });
@@ -592,6 +613,9 @@ out vec4 frag_col;
 
 uniform mat4 u_inv_vp;
 uniform vec3 u_cam_pos;
+uniform vec2 u_center_ang;
+uniform float u_parallax_k;
+uniform vec2 u_gun_aim;
 uniform int u_env;
 uniform int u_show_target;
 uniform float u_target_scale;
@@ -648,14 +672,6 @@ float palmSilhouette(vec2 uv, vec2 base, float h, float lean) {
     return clamp(max(trunk, leaves), 0.0, 1.0);
 }
 
-// Out-of-focus camera lens bokeh orb (soft disc + subtle cat's-eye optical rim)
-vec3 bokehOrb(vec2 p, vec2 center, float rad, vec3 tint, float strength) {
-    float d = length(p - center) / rad;
-    float disc = smoothstep(1.06, 0.78, d);
-    float rim = smoothstep(0.55, 0.94, d) * disc * 0.45;
-    return tint * (disc * 0.72 + rim) * strength;
-}
-
 // Realistic chamfered IPSC / USPSA cardboard silhouette SDF
 float sdUspsaTorso(vec2 p) {
     // Upper head A/B box + neck + chamfered torso shoulders
@@ -677,8 +693,11 @@ void main() {
     // 3D world projection onto downrange bay plane at z = -12.0
     float t_plane = (-12.0 - u_cam_pos.z) / min(dir.z, -0.15);
     vec2 wp = u_cam_pos.xy + dir.xy * t_plane;
-    // Angular view coordinates centered on bore axis (0, 0)
-    vec2 ang = dir.xy / max(-dir.z, 0.15);
+    // Angular view coordinates centered on the optical axis:
+    // - Orbiting the camera applies realistic damped parallax matching the collimated reticle
+    // - Gun sway / recoil (`u_gun_aim`) shifts the world & target off the bore axis
+    vec2 ang_raw = dir.xy / max(-dir.z, 0.15);
+    vec2 ang = (ang_raw - u_center_ang) + u_center_ang * u_parallax_k + u_gun_aim;
     float grain = (hash(v_uv * 960.0) - 0.5) * 0.016;
 
     vec3 col;
@@ -842,42 +861,145 @@ void main() {
         }
     } else {
         // ====================================================================
-        // 3: Night Street — Rain-Slicked Vice City Urban Night + Optical Bokeh
+        // 3: Night Street — Photorealistic Rain-Dampened Vice City Boulevard
         // ====================================================================
-        float horizon = -0.04;
+        float horizon = -0.025;
         if (ang.y >= horizon) {
-            float h = clamp((ang.y - horizon) * 2.5, 0.0, 1.0);
-            // Dark nocturnal sky + urban sodium/neon horizon light dome
-            col = mix(vec3(0.08, 0.09, 0.16), vec3(0.025, 0.032, 0.065), pow(h, 0.65));
+            float h = clamp((ang.y - horizon) * 2.4, 0.0, 1.0);
+            // Humid coastal night sky with warm city light-pollution dome & faint moonlit cloud strata
+            vec3 sky_low = vec3(0.095, 0.090, 0.145);
+            vec3 sky_hi  = vec3(0.018, 0.022, 0.046);
+            col = mix(sky_low, sky_hi, pow(h, 0.62));
 
-            // Dark multi-story urban street canyon silhouettes left & right
-            float canyon = smoothstep(0.06, 0.15, abs(ang.x));
-            float b_top = 0.09 + hash(vec2(floor(ang.x * 12.0), 7.0)) * 0.16 * canyon;
-            if (ang.y - horizon < b_top) {
-                col = vec3(0.032, 0.036, 0.055);
+            // Soft drifting night clouds catching ambient city glow
+            float ncloud = fbm(vec2(ang.x * 3.1 + 2.2, (ang.y - horizon) * 5.8));
+            float cmask = smoothstep(0.46, 0.78, ncloud) * smoothstep(0.04, 0.25, h) * (1.0 - h * 0.6);
+            col = mix(col, vec3(0.11, 0.11, 0.17), cmask * 0.55);
+
+            // Distant skyline silhouette behind the avenue vanishing point
+            float far_id = floor(ang.x * 28.0);
+            float far_h = (0.025 + pow(hash(vec2(far_id, 3.1)), 1.6) * 0.085) * step(0.15, hash(vec2(far_id, 8.2)));
+            float by = ang.y - horizon;
+            if (by < far_h) {
+                vec3 fb = vec3(0.030, 0.034, 0.052);
+                vec2 fw = fract(vec2(ang.x * 112.0, by * 240.0));
+                vec2 fwc = floor(vec2(ang.x * 112.0, by * 240.0));
+                float lit = step(0.76, hash(fwc + far_id * 7.3))
+                          * step(0.24, fw.x) * step(fw.x, 0.76) * step(0.28, fw.y) * step(fw.y, 0.72);
+                vec3 wt = mix(vec3(0.95, 0.76, 0.48), vec3(0.72, 0.86, 1.0), hash(fwc + 1.9));
+                fb += wt * lit * 0.42;
+                col = mix(fb, sky_low * 0.7, 0.18);
             }
 
-            // Out-of-focus urban night bokeh orbs (streetlights, neon signs, traffic taillights)
-            col += bokehOrb(ang, vec2(-0.19, 0.09), 0.038, vec3(1.0, 0.72, 0.32), 0.42);
-            col += bokehOrb(ang, vec2(0.18, 0.10), 0.034, vec3(1.0, 0.68, 0.30), 0.38);
-            col += bokehOrb(ang, vec2(-0.11, 0.03), 0.026, vec3(0.18, 0.82, 1.0), 0.34);
-            col += bokehOrb(ang, vec2(0.13, 0.035), 0.030, vec3(1.0, 0.24, 0.58), 0.36);
-            col += bokehOrb(ang, vec2(-0.04, -0.01), 0.018, vec3(1.0, 0.14, 0.16), 0.44);
-            col += bokehOrb(ang, vec2(0.05, -0.012), 0.017, vec3(1.0, 0.14, 0.16), 0.40);
-            col += bokehOrb(ang, vec2(0.24, 0.02), 0.042, vec3(0.22, 0.62, 1.0), 0.25);
-        } else {
-            // Rain-wet dark Vice City asphalt reflecting blurred vertical neon & taillight streaks
-            float gt = clamp((horizon - ang.y) * 3.6, 0.0, 1.0);
-            float asph = fbm(vec2(ang.x * 18.0, 1.4 / max(gt + 0.06, 0.06)));
-            float puddle = smoothstep(0.42, 0.68, fbm(wp * 2.4));
-            col = mix(vec3(0.055, 0.062, 0.088), vec3(0.025, 0.028, 0.042), gt) + (asph - 0.5) * 0.025;
+            // Left & right foreground boulevard building facades framing the street corridor
+            float ax = abs(ang.x);
+            if (ax > 0.105) {
+                float side_sign = sign(ang.x);
+                float facade_id = floor(ang.x * 11.0);
+                float roof = 0.13 + hash(vec2(facade_id, 4.7)) * 0.17 + (ax - 0.105) * 0.55;
+                if (by < roof) {
+                    // Subtle concrete/stucco facade lit from below by streetlamps
+                    float base_lit = exp(-by * 9.0) * 0.055;
+                    vec3 wall = vec3(0.032, 0.036, 0.050) + vec3(0.95, 0.72, 0.44) * base_lit;
 
+                    // Crisp architectural window grid (warm apartments + cool office floors)
+                    vec2 wgrid = vec2(ang.x * 46.0, by * 96.0);
+                    vec2 wc = floor(wgrid);
+                    vec2 wf = fract(wgrid);
+                    float wframe = step(0.22, wf.x) * step(wf.x, 0.78) * step(0.24, wf.y) * step(wf.y, 0.76);
+                    float w_on = step(0.72, hash(wc + vec2(side_sign * 19.0, 5.1))) * step(0.025, by);
+                    vec3 wcol = mix(vec3(1.0, 0.78, 0.46), vec3(0.66, 0.84, 1.0), hash(wc + 2.3));
+                    wall += wcol * wframe * w_on * 0.48;
+
+                    // Ground-floor warm/subtle storefront strip near street level
+                    float shop = smoothstep(0.024, 0.008, by) * smoothstep(0.11, 0.14, ax);
+                    vec3 shop_tint = (side_sign < 0.0) ? vec3(0.85, 0.58, 0.34) : vec3(0.32, 0.68, 0.88);
+                    wall += shop_tint * shop * 0.22;
+
+                    col = wall;
+                }
+            }
+
+            // Subtle boulevard palm silhouettes on the sidewalk edges
+            float palms = palmSilhouette(ang, vec2(-0.155, horizon), 0.17, 0.16)
+                        + palmSilhouette(ang, vec2(0.165, horizon), 0.16, -0.15);
+            col = mix(col, vec3(0.018, 0.022, 0.032), clamp(palms, 0.0, 1.0) * 0.88);
+
+            // Receding realistic cobra-head streetlamps along both curbs (sharp bulbs + soft volumetric haze)
+            for (int k = 0; k < 4; k++) {
+                float d_t = float(k) / 3.0;
+                float lx = mix(0.215, 0.062, pow(d_t, 0.78));
+                float ly = horizon + mix(0.165, 0.036, pow(d_t, 0.82));
+                float sz = mix(1.0, 0.38, d_t);
+                for (int s = 0; s < 2; s++) {
+                    float sx = (s == 0) ? -lx : lx;
+                    // Slim vertical dark steel lamp pole
+                    float pole_w = 0.0022 * sz;
+                    if (ang.y < ly && abs(ang.x - sx * 1.08) < pole_w) {
+                        col = mix(col, vec3(0.022, 0.025, 0.034), 0.75);
+                    }
+                    // Pinpoint bright LED/sodium bulb + natural inverse-square atmospheric halo
+                    float ld = length((ang - vec2(sx, ly)) * vec2(1.0, 1.35)) / sz;
+                    float core = exp(-ld * 180.0) * 1.25;
+                    float halo = exp(-ld * 24.0) * 0.24;
+                    float cone = exp(-abs(ang.x - sx) * (22.0 / sz)) * smoothstep(ly + 0.01, ly - 0.06 * sz, ang.y) * 0.045;
+                    vec3 lamp_col = vec3(1.0, 0.82, 0.56);
+                    col += lamp_col * (core + halo + cone);
+                }
+            }
+
+            // Distant oncoming headlights & receding red taillights near the boulevard vanishing point
+            vec2 car_l = vec2(-0.022, horizon + 0.007);
+            vec2 car_r = vec2(-0.010, horizon + 0.007);
+            vec2 tail_l = vec2(0.014, horizon + 0.008);
+            vec2 tail_r = vec2(0.026, horizon + 0.008);
+            col += vec3(0.95, 0.96, 1.0) * (exp(-length(ang - car_l) * 150.0) + exp(-length(ang - car_r) * 150.0)) * 0.75;
+            col += vec3(1.0, 0.14, 0.12) * (exp(-length(ang - tail_l) * 145.0) + exp(-length(ang - tail_r) * 145.0)) * 0.72;
+            col += vec3(1.0, 0.14, 0.12) * exp(-length(ang - vec2(0.020, horizon + 0.008)) * 34.0) * 0.14;
+        } else {
+            // Perspective-projected rain-dampened city avenue + curbs + specular puddle reflections
+            float dy = max(horizon - ang.y, 0.003);
+            float z_road = 0.22 / dy;               // perspective depth down the street
+            float x_road = ang.x * z_road;          // lateral world coord on the road (-1..+1 = street lanes)
+            float fog = 1.0 - exp(-z_road * 0.12);  // natural distance haze near horizon
+
+            // Fine asphalt aggregate & rain puddle mask
+            float grit = fbm(vec2(x_road * 6.5, z_road * 2.2));
+            float micro = (hash(floor(vec2(x_road * 90.0, z_road * 45.0))) - 0.5) * 0.025;
+            float wetness = smoothstep(0.36, 0.72, fbm(vec2(x_road * 1.4, z_road * 0.55)));
+
+            float in_road = step(abs(x_road), 1.05);
+            float curb = smoothstep(0.06, 0.015, abs(abs(x_road) - 1.06));
+
+            // Base wet dark asphalt vs concrete sidewalk
+            vec3 asphalt = vec3(0.036, 0.040, 0.052) + (grit - 0.5) * 0.022 + micro;
+            vec3 sidewalk = vec3(0.062, 0.064, 0.074) + (grit - 0.5) * 0.024;
+            col = mix(sidewalk, asphalt, in_road);
+            col += vec3(0.05, 0.05, 0.055) * curb;
+
+            // Perspective double-yellow center line + white shoulder lines
+            float center_line = smoothstep(0.026, 0.010, abs(abs(x_road) - 0.032)) * in_road;
+            float dash = step(0.38, fract(z_road * 0.65));
+            float lane_mark = smoothstep(0.020, 0.008, abs(abs(x_road) - 0.54)) * dash * in_road;
+            float edge_line = smoothstep(0.024, 0.010, abs(abs(x_road) - 0.96)) * in_road;
+            col = mix(col, vec3(0.55, 0.42, 0.14), center_line * 0.52);
+            col = mix(col, vec3(0.42, 0.44, 0.48), max(lane_mark, edge_line) * 0.36);
+
+            // Realistic elongated vertical reflections of streetlamps & traffic on wet asphalt
+            float shimmer = 0.72 + 0.28 * sin(z_road * 18.0 + grit * 9.0);
             vec3 refl = vec3(0.0);
-            refl += vec3(1.0, 0.68, 0.28) * exp(-abs(ang.x + 0.19) * 18.0) * 0.26;
-            refl += vec3(1.0, 0.24, 0.58) * exp(-abs(ang.x - 0.13) * 20.0) * 0.28;
-            refl += vec3(0.18, 0.82, 1.00) * exp(-abs(ang.x + 0.11) * 22.0) * 0.24;
-            refl += vec3(1.0, 0.14, 0.16) * (exp(-abs(ang.x + 0.04) * 32.0) + exp(-abs(ang.x - 0.05) * 32.0)) * 0.25;
-            col += refl * (0.35 + 0.65 * puddle) * (1.0 - gt * 0.45) + grain;
+            // Warm sodium/LED curb lamp reflection streaks
+            float lamp_streak = exp(-abs(abs(x_road) - 0.88) * 5.2) * (0.45 + 0.55 * sin(z_road * 1.9));
+            refl += vec3(1.0, 0.76, 0.44) * max(lamp_streak, 0.0) * 0.22;
+            // Subtle cool/warm storefront spill near sidewalks
+            refl += vec3(0.75, 0.48, 0.28) * exp(-abs(x_road + 1.15) * 3.8) * 0.14;
+            refl += vec3(0.28, 0.62, 0.88) * exp(-abs(x_road - 1.15) * 3.8) * 0.14;
+            // Distant headlight & red taillight wet-road streaks
+            refl += vec3(0.88, 0.92, 1.0) * exp(-abs(x_road + 0.16) * 8.0) * exp(-dy * 9.0) * 0.24;
+            refl += vec3(1.0, 0.14, 0.12) * exp(-abs(x_road - 0.20) * 8.0) * exp(-dy * 9.0) * 0.26;
+
+            col += refl * (0.28 + 0.72 * wetness) * shimmer;
+            col = mix(col, vec3(0.075, 0.075, 0.115), fog * 0.55) + grain;
         }
     }
 
@@ -1120,6 +1242,8 @@ in vec2 v_luv;
 out vec4 frag_col;
 
 uniform vec3 u_cam_pos;
+uniform vec2 u_center_ang;
+uniform float u_parallax_k;
 uniform int u_env;
 uniform int u_is_holo;
 uniform int u_clear_glass;
@@ -1134,12 +1258,13 @@ float hash(vec2 p) {
 }
 
 void main() {
-    // 1. True 3D Collimated Optical Parallax:
-    // Project the viewer's 3D sight ray through the glass onto the infinity focal plane (`dir.xy / -dir.z`).
-    // As you tilt/orbit the 3D optic, the reticle stays anchored to the distant target and clips naturally
-    // behind the 3D scope tube walls via GL_DEPTH_TEST!
+    // 1. Calibrated Collimated Optical Parallax:
+    // At 0°/0° ADS, eye, lens center, reticle, and target align dead-center.
+    // As you orbit/tilt the camera, the reticle stays locked to the target and drifts subtly across
+    // the glass (damped by `u_parallax_k`) before clipping naturally at the inner housing bezel.
     vec3 ray = normalize(v_wpos - u_cam_pos);
-    vec2 ang_xy = ray.xy / max(-ray.z, 0.1);
+    vec2 ang_raw = ray.xy / max(-ray.z, 0.1);
+    vec2 ang_xy = (ang_raw - u_center_ang) + u_center_ang * u_parallax_k;
     vec2 ret_uv = vec2(0.5 + ang_xy.x / (2.0 * u_ret_tan), 0.5 - ang_xy.y / (2.0 * u_ret_tan));
 
     // Physical optical light-transport accumulator (premultiplied: `final = emit + bg * trans`)

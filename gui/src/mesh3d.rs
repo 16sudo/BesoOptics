@@ -466,19 +466,6 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             mb.add_turret_cylinder([0.0, -(r_out + 0.19), -0.11], 0, 0.024, 0.185, 16, 2.0);
             mb.add_picatinny_receiver(-(r_out + 0.29), -0.54, 0.46);
 
-            // Lower co-witness iron sight ring inside the bottom third (matches GTA VI Stiff Tip)
-            mb.lathe_z(
-                0.0,
-                -(ap_ry * 0.62),
-                &[
-                    (-0.24, 0.078, 3.0),
-                    (-0.24, 0.104, 3.0),
-                    (-0.30, 0.104, 3.0),
-                    (-0.30, 0.078, 3.0),
-                ],
-                32,
-            );
-
             build_circular_lens(ap_rx, ap_ry, z_lens, 56)
         }
 
@@ -593,7 +580,6 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             let r_oc_in = ap_rx;
             let r_oc_out = ap_rx + 0.045;
             let r_tube_out = 0.275;
-            let r_tube_in = 0.245;
             let r_obj_out = 0.435;
             let r_obj_in = 0.400;
 
@@ -612,13 +598,9 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             ];
             mb.lathe_z(0.0, 0.0, &outer_prof, 64);
 
-            // Stepped internal baffled sniper tube (creates authentic 3D exit-pupil & objective clipping on tilt!)
+            // Clean ocular inner bezel sleeve (no constricted second circle blocking the sight picture)
             let inner_prof = [
-                (-0.95, -r_obj_in, 1.0),
-                (-0.60, -r_obj_in, 1.0),
-                (-0.44, -r_tube_in, 1.0),
-                (0.10, -r_tube_in, 1.0),
-                (0.20, -r_oc_in, 1.0),
+                (z_lens - 0.02, -r_oc_in, 1.0),
                 (0.42, -r_oc_in, 1.0),
             ];
             mb.lathe_z(0.0, 0.0, &inner_prof, 64);
@@ -667,9 +649,7 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             ];
             mb.lathe_z(0.0, 0.0, &outer_prof, 60);
             let inner_prof = [
-                (-0.78, -r_front_in, 1.0),
-                (0.12, -r_front_in, 1.0),
-                (0.22, -r_in, 1.0),
+                (z_lens - 0.02, -r_in, 1.0),
                 (0.40, -r_in, 1.0),
             ];
             mb.lathe_z(0.0, 0.0, &inner_prof, 60);
@@ -690,7 +670,6 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             let r_in = ap_rx;
             let r_oc_out = ap_rx + 0.048;
             let r_waist_out = 0.27;
-            let r_waist_in = 0.235;
             let r_obj_out = 0.415;
             let r_obj_in = 0.375;
 
@@ -708,11 +687,7 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             ];
             mb.lathe_z(0.0, 0.0, &outer_prof, 60);
             let inner_prof = [
-                (-0.74, -r_obj_in, 1.0),
-                (-0.44, -r_obj_in, 1.0),
-                (-0.18, -r_waist_in, 1.0),
-                (0.04, -r_waist_in, 1.0),
-                (0.18, -r_in, 1.0),
+                (z_lens - 0.02, -r_in, 1.0),
                 (0.38, -r_in, 1.0),
             ];
             mb.lathe_z(0.0, 0.0, &inner_prof, 60);

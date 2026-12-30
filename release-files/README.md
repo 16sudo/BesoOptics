@@ -1,4 +1,4 @@
-# BesoOptics v2.3.0
+# BesoOptics v2.4.0
 
 Custom 3D scopes, holos, and red dots for GTA VI (1.0.2.1).
 
@@ -6,22 +6,22 @@ The archive is self-contained. Keep `BesoOptics.exe` next to the `presets` folde
 
 ## Requirements
 
-- A GTA VI PC runner (VODKA, Tequila, Victory, LARP, etc.) with [VISE](https://github.com/letilav0/VISE) installed:
-  - `plugins\vise-textures.asi` loads custom scopes, holo masks, clear glass, and housing markings.
-  - `plugins\vise-vfs.asi` loads custom RGB colors and in-game optical scale.
+- A GTA VI PC runner (VODKA, Darner, Tequila, Victory, LARP, etc.)
+- [VISE](https://github.com/letilav0/VISE) (`plugins\vise-textures.asi` + `plugins\vise-vfs.asi`) — **or just click `You Do It` inside BesoOptics to auto-install it with SHA-256 verification.**
 
 ## Quick start
 
 1. Extract the entire zip into its own folder.
-2. Double-click `BesoOptics.exe`. The app finds your VODKA or Tequila folder automatically, or click **Browse**.
-3. For holo and red-dot sights:
+2. Double-click `BesoOptics.exe`. The app finds your VODKA, Darner, Tequila, Victory, or LARP folder automatically, or click **Browse**.
+3. If the Game Folder card shows a warning (missing VISE or disabled `xinput1_4.dll.off`), click **`You Do It`** right next to it.
+4. For holo and red-dot sights:
    - Pick a built-in shape or drag a PNG onto the window.
    - Choose the preview sight (Stiff Tip, EOTech, Pistol, Rifle Dot) and toggle 1:1 / 2.25x to compare in-game size against alignment.
    - Adjust **In-Game Optical Scale** (0.50x to 3.00x), **Reticle RGB**, and **Glow Intensity**.
-   - First time with custom RGB or scale: click **Browse .zmt** and select your vanilla `weapon_surface_presets.zmt`. A `.vanilla` backup is saved next to it.
+   - First time with custom RGB or scale: click **`You Do It`** to auto-find your vanilla `weapon_surface_presets.zmt` across detected ports (or **Browse** to select it once). A `.vanilla` backup is saved next to it.
    - Click **Apply**.
-4. For 3D scopes: open the **3D Scopes** tab, pick Mil-Dot, ACOG BDC, LPVO Holo, Clean, or a custom PNG. Crystal-Clear Scope Glass and Real-Brand Markings are optional. Click **Apply**.
-5. Restart GTA VI.
+5. For 3D scopes: open the **3D Scopes** tab, pick Mil-Dot, ACOG BDC, LPVO Holo, Clean, or a custom PNG. Crystal-Clear Scope Glass and Real-Brand Markings are optional. Click **Apply**.
+6. Restart GTA VI.
 
 ## CLI installer
 
@@ -35,10 +35,13 @@ Click the gear icon in the top-right of the app to switch between Vice Sunset, M
 
 Click **Restore Vanilla** in the bottom bar of `BesoOptics.exe`. It removes all custom `.dgtex` files and `.zmt` overrides. Or run `Install-BesoOptics.cmd` and choose **U**.
 
-## Troubleshooting
+## Troubleshooting & Fallbacks
 
-Click the gear icon in the top-right of `BesoOptics.exe` to open the built-in **Troubleshooting & Health Check** panel. It checks your runner folder, `xinput1_4.dll`, `vise-textures.asi`, `vise-vfs.asi`, and `.zmt` cache automatically with 1-click fixes and a **Copy Report** button.
+Click the gear icon in the top-right of `BesoOptics.exe` (or **Help** on the Game Folder card) to open **Troubleshooting & Health Check**. Click **`Fix All (You Do It)`** to resolve all auto-fixable issues at once.
 
-- **Reticle didn't change in-game**: make sure `vise-textures.asi` is in `<runner>\plugins` and that `xinput1_4.dll` is enabled (not `.off`). Restart the game after applying `.dgtex` files.
-- **Shape changed but color or size is still vanilla**: make sure `vise-vfs.asi` is installed and select your vanilla `weapon_surface_presets.zmt` once in the app (it caches globally in `%LOCALAPPDATA%\BesoOptics`).
+- **Reticle didn't change in-game**: click **`You Do It`** next to the VISE warning so `xinput1_4.dll`, `vise_core.dll`, `vise-textures.asi`, and `vise-vfs.asi` are installed, then restart GTA VI.
+- **Shape changed but color or size is still vanilla**: click **`You Do It`** on the `.zmt` warning to auto-find your vanilla `weapon_surface_presets.zmt` across detected ports, or click **Browse** to pick it once (cached globally in `%LOCALAPPDATA%\BesoOptics`).
+- **Offline or GitHub blocked when clicking `You Do It`**: BesoOptics automatically falls back to cloning VISE locally from any other healthy detected port on your PC (e.g. VODKA → Darner). If no other port has VISE, click **Manual VISE DL** in Settings → Troubleshooting.
+- **Game won't boot after installing VISE**: open Settings → Troubleshooting and click **`Rollback xinput`** to restore your saved `xinput1_4.dll.pre-vise.bak`, or add a Windows Security exclusion for your runner folder.
+- **Running Darner + Kerosene / other mods**: `You Do It` preserves your existing `ViceHook.dll`, `vise.ini`, and Kerosene files automatically. Close GTA VI before clicking `You Do It` so files aren't locked.
 - **Custom PNG is clipped at the edges**: turn on **Guides** and keep the drawing inside the center box. Use **Size Inside Sight** (1.5x to 2.5x) to enlarge it inside the lens.

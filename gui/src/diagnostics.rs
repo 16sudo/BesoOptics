@@ -1,13 +1,25 @@
-//! Built-in Troubleshooting & Health Diagnostics for GTA VI runners (VODKA, Tequila, VISE).
+//! Built-in Troubleshooting, Health Diagnostics & 1-Click "You Do It" Auto-Fixer
+//! for GTA VI runners (VODKA, Darner, Tequila, Victory, LARP, VISE).
 //!
-//! Runs read-only checks on the active runner folder and provides safe 1-click fixes
-//! (re-enabling `xinput1_4.dll.off`, cleaning stale `CustomOpticsLive.*` files, opening mods folder,
-//! and copying a plain-text support report).
+//! Runs read-only checks on the active runner folder and provides safe 1-click fixes:
+//! - 1-click VISE auto-installer (GitHub `letilav0/VISE` with SHA-256 verification + offline local-port clone fallback)
+//! - Re-enabling `xinput1_4.dll.off` and rolling back `xinput1_4.dll.pre-vise.bak`
+//! - Auto-finding vanilla `weapon_surface_presets.zmt` across detected ports
+//! - Cleaning stale `CustomOpticsLive.*` files, verifying `.dgtex` headers, and copying a plain-text support report.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use crate::holo::validate_vanilla_wsp_bytes;
+
+pub const VISE_RELEASES_URL: &str = "https://github.com/letilav0/VISE/releases/latest";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckSeverity {
@@ -18,9 +30,10 @@ pub enum CheckSeverity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickFix {
+    InstallVise,
     EnableXinputProxy,
     CleanStaleLivePlugin,
-    OpenViseReleases,
+    AutoFindZmt,
     SelectZmtFile,
 }
 
@@ -37,6 +50,8 @@ pub struct DiagnosticReport {
     pub items: Vec<DiagnosticItem>,
     pub detected_game_data_rpf: Option<PathBuf>,
     pub active_dgtex_count: usize,
+    pub has_xinput_backup: bool,
+    pub running_game: Option<String>,
 }
 
 impl DiagnosticReport {
@@ -46,6 +61,20 @@ impl DiagnosticReport {
             .any(|i| matches!(i.severity, CheckSeverity::Warn | CheckSeverity::Error))
     }
 
+    pub fn has_auto_fixes(&self) -> bool {
+        self.items.iter().any(|i| {
+            matches!(
+                i.fix,
+                Some(
+                    QuickFix::InstallVise
+                        | QuickFix::EnableXinputProxy
+                        | QuickFix::CleanStaleLivePlugin
+                        | QuickFix::AutoFindZmt
+                )
+            )
+        })
+    }
+
     pub fn format_support_report(&self, runner: &Path) -> String {
         let mut out = format!(
             "BesoOptics v{} Diagnostic Report\nRunner: {}\nActive .dgtex: {}\n",
@@ -53,6 +82,9 @@ impl DiagnosticReport {
             runner.display(),
             self.active_dgtex_count
         );
+        if let Some(proc_name) = &self.running_game {
+            out.push_str(&format!("Running Game Process: {proc_name}\n"));
+        }
         if let Some(rpf) = &self.detected_game_data_rpf {
             out.push_str(&format!("Detected data.rpf: {}\n", rpf.display()));
         }
@@ -66,6 +98,34 @@ impl DiagnosticReport {
             out.push_str(&format!("  {tag} {}: {}\n", item.title, item.detail));
         }
         out
+    }
+}
+
+/// Detect whether a GTA VI runner process is currently open (files may be locked).
+pub fn detect_running_runner() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/NH", "/FO", "CSV"]).creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        for name in [
+            "vodka.exe",
+            "darner.exe",
+            "darner-native.exe",
+            "tequila.exe",
+            "victory.exe",
+            "larp.exe",
+        ] {
+            if text.contains(&format!("\"{name}\"")) {
+                return Some(name.to_owned());
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -107,12 +167,23 @@ pub fn detect_gta6_data_rpf() -> Option<PathBuf> {
 pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticReport {
     let mut items = Vec::new();
     let detected_game_data_rpf = detect_gta6_data_rpf();
+    let running_game = detect_running_runner();
+    let has_xinput_backup = runner.join("xinput1_4.dll.pre-vise.bak").is_file();
+
+    if let Some(proc_name) = &running_game {
+        items.push(DiagnosticItem {
+            title: "Game Currently Running".into(),
+            detail: format!("{proc_name} is open — close GTA VI before installing VISE or applying changes."),
+            severity: CheckSeverity::Warn,
+            fix: None,
+        });
+    }
 
     // 1. Runner folder check
     if !runner.is_dir() {
         items.push(DiagnosticItem {
             title: "Game Folder".into(),
-            detail: "Runner folder does not exist — click Browse to select VODKA or Tequila.".into(),
+            detail: "Runner folder does not exist — click Browse to select VODKA, Darner, or Tequila.".into(),
             severity: CheckSeverity::Error,
             fix: None,
         });
@@ -120,6 +191,8 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
             items,
             detected_game_data_rpf,
             active_dgtex_count: 0,
+            has_xinput_backup,
+            running_game,
         };
     }
 
@@ -136,7 +209,11 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
     if xinput_on {
         items.push(DiagnosticItem {
             title: "VISE Loader Proxy".into(),
-            detail: "xinput1_4.dll is active".into(),
+            detail: if has_xinput_backup {
+                "xinput1_4.dll is active (pre-VISE backup saved)".into()
+            } else {
+                "xinput1_4.dll is active".into()
+            },
             severity: CheckSeverity::Ok,
             fix: None,
         });
@@ -149,10 +226,10 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
         });
     } else {
         items.push(DiagnosticItem {
-            title: "VISE Loader Proxy".into(),
-            detail: "xinput1_4.dll not found — install VISE if reticles don't appear in-game.".into(),
+            title: "VISE Loader Proxy Missing".into(),
+            detail: "xinput1_4.dll not found — click You Do It to auto-install VISE safely.".into(),
             severity: CheckSeverity::Warn,
-            fix: Some(QuickFix::OpenViseReleases),
+            fix: Some(QuickFix::InstallVise),
         });
     }
 
@@ -173,7 +250,7 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
             title: "Texture Loader Missing".into(),
             detail: "Install VISE (vise-textures.asi) so GTA VI loads custom .dgtex optics.".into(),
             severity: CheckSeverity::Error,
-            fix: Some(QuickFix::OpenViseReleases),
+            fix: Some(QuickFix::InstallVise),
         });
     }
 
@@ -191,7 +268,7 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
             title: "VFS Loader Missing".into(),
             detail: "Shapes work, but add vise-vfs.asi for custom red-dot RGB & optical scale.".into(),
             severity: CheckSeverity::Warn,
-            fix: Some(QuickFix::OpenViseReleases),
+            fix: Some(QuickFix::InstallVise),
         });
     }
 
@@ -214,13 +291,13 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
         _ => {
             let hint = detected_game_data_rpf
                 .as_ref()
-                .map(|r| format!("Not cached yet. Extract from {} once, then drop it onto BesoOptics.", r.display()))
-                .unwrap_or_else(|| "Not cached yet — select vanilla weapon_surface_presets.zmt for custom RGB & scale.".into());
+                .map(|r| format!("Not cached yet — click You Do It to scan ports, or extract from {}.", r.display()))
+                .unwrap_or_else(|| "Not cached yet — click You Do It to scan ports, or pick vanilla weapon_surface_presets.zmt.".into());
             items.push(DiagnosticItem {
                 title: "Vanilla .zmt Not Cached".into(),
                 detail: hint,
                 severity: CheckSeverity::Warn,
-                fix: Some(QuickFix::SelectZmtFile),
+                fix: Some(QuickFix::AutoFindZmt),
             });
         }
     }
@@ -230,25 +307,45 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
     if !stale_files.is_empty() {
         items.push(DiagnosticItem {
             title: "Old Live Plugin Found".into(),
-            detail: format!("{} leftover CustomOpticsLive file(s) found — remove to avoid trainer issues.", stale_files.len()),
+            detail: format!("{} leftover CustomOpticsLive file(s) found — remove to avoid trainer crashes.", stale_files.len()),
             severity: CheckSeverity::Warn,
             fix: Some(QuickFix::CleanStaleLivePlugin),
         });
     }
 
+    // 7. Installed .dgtex integrity check
     let tex_dir = runner.join("mods").join("textures").join("custom-optics");
-    let active_dgtex_count = fs::read_dir(&tex_dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dgtex"))
-                .count()
-        })
-        .unwrap_or(0);
+    let mut active_dgtex_count = 0usize;
+    let mut bad_dgtex_count = 0usize;
+    if let Ok(rd) = fs::read_dir(&tex_dir) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("dgtex") {
+                active_dgtex_count += 1;
+                let ok = fs::read(&p)
+                    .map(|b| b.len() >= 512 && &b[..5] == b"DGTEX")
+                    .unwrap_or(false);
+                if !ok {
+                    bad_dgtex_count += 1;
+                }
+            }
+        }
+    }
+    if bad_dgtex_count > 0 {
+        items.push(DiagnosticItem {
+            title: "Corrupted .dgtex File(s)".into(),
+            detail: format!("{bad_dgtex_count} installed .dgtex file(s) failed header validation — re-apply your optics."),
+            severity: CheckSeverity::Error,
+            fix: None,
+        });
+    }
 
     DiagnosticReport {
         items,
         detected_game_data_rpf,
         active_dgtex_count,
+        has_xinput_backup,
+        running_game,
     }
 }
 
@@ -275,6 +372,17 @@ pub fn fix_enable_xinput(runner: &Path) -> Result<String, String> {
     Ok("Re-enabled xinput1_4.dll — restart GTA VI.".into())
 }
 
+/// Roll back `xinput1_4.dll` to its `.pre-vise.bak` backup if a runner has trouble booting with VISE.
+pub fn rollback_vise_xinput(runner: &Path) -> Result<String, String> {
+    let bak = runner.join("xinput1_4.dll.pre-vise.bak");
+    let active = runner.join("xinput1_4.dll");
+    if !bak.is_file() {
+        return Err("No xinput1_4.dll.pre-vise.bak backup found in this runner folder.".into());
+    }
+    fs::copy(&bak, &active).map_err(|e| format!("Could not restore xinput1_4.dll backup (close GTA VI first): {e}"))?;
+    Ok("Restored pre-VISE xinput1_4.dll backup — restart GTA VI.".into())
+}
+
 pub fn fix_clean_stale_live_plugins(runner: &Path) -> Result<String, String> {
     let files = find_stale_live_plugins(runner);
     let mut removed = 0usize;
@@ -293,6 +401,255 @@ pub fn fix_clean_stale_live_plugins(runner: &Path) -> Result<String, String> {
     }
 }
 
+/// Check whether `dir` has a complete, healthy VISE installation we can clone offline.
+pub fn has_complete_vise(dir: &Path) -> bool {
+    dir.join("xinput1_4.dll").is_file()
+        && dir.join("vise_core.dll").is_file()
+        && dir.join("plugins").join("vise-textures.asi").is_file()
+        && dir.join("plugins").join("vise-vfs.asi").is_file()
+        && dir.join("profiles").join("1.0.2.1.json").is_file()
+}
+
+fn copy_dir_recursive_preserve(src: &Path, dst: &Path, preserve_names: &[&str]) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
+        let name = entry.file_name();
+        let name_lossy = name.to_string_lossy();
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if src_path.is_dir() {
+            copy_dir_recursive_preserve(&src_path, &dst_path, preserve_names)?;
+        } else {
+            if preserve_names.iter().any(|p| p.eq_ignore_ascii_case(&name_lossy)) && dst_path.is_file() {
+                continue;
+            }
+            fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("Failed copying {} -> {} (close GTA VI first): {e}", src_path.display(), dst_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy VISE core files from a verified source directory (extracted bundle or healthy local port) into `dst`.
+/// Safely backs up any non-VISE `xinput1_4.dll` and preserves user configs & existing `ViceHook.dll`.
+fn copy_vise_from_source(src_root: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+
+    // Backup pre-existing xinput1_4.dll once if VISE wasn't already installed here
+    let dst_xinput = dst.join("xinput1_4.dll");
+    let dst_bak = dst.join("xinput1_4.dll.pre-vise.bak");
+    if dst_xinput.is_file() && !dst.join("vise_core.dll").is_file() && !dst_bak.is_file() {
+        let _ = fs::copy(&dst_xinput, &dst_bak);
+    }
+
+    // Core binaries (always update)
+    for file in ["xinput1_4.dll", "vise_core.dll", "vise-bundle.json"] {
+        let s = src_root.join(file);
+        if s.is_file() {
+            fs::copy(&s, dst.join(file))
+                .map_err(|e| format!("Failed installing {file} (close GTA VI first): {e}"))?;
+        }
+    }
+
+    // Optional files: install only if absent so we never clobber user config or Darner/Kerosene ViceHook.dll
+    for file in ["vise.ini", "ViceHook.dll"] {
+        let s = src_root.join(file);
+        let d = dst.join(file);
+        if s.is_file() && !d.is_file() {
+            let _ = fs::copy(&s, &d);
+        }
+    }
+
+    // Profiles (required for 1.0.2.1 native/pattern binding)
+    if src_root.join("profiles").is_dir() {
+        copy_dir_recursive_preserve(&src_root.join("profiles"), &dst.join("profiles"), &[])?;
+    }
+
+    // Bundled plugins (preserve user .ini / settings JSON)
+    let src_plugins = src_root.join("plugins");
+    let dst_plugins = dst.join("plugins");
+    fs::create_dir_all(&dst_plugins).map_err(|e| format!("Failed creating plugins dir: {e}"))?;
+    for asi in [
+        "vise-textures.asi",
+        "vise-vfs.asi",
+        "vise-luau.asi",
+        "vise-menu.asi",
+        "vise-mnk.asi",
+    ] {
+        let s = src_plugins.join(asi);
+        if s.is_file() {
+            fs::copy(&s, dst_plugins.join(asi))
+                .map_err(|e| format!("Failed installing {asi} (close GTA VI first): {e}"))?;
+        }
+    }
+    if src_plugins.join("locales").is_dir() {
+        copy_dir_recursive_preserve(&src_plugins.join("locales"), &dst_plugins.join("locales"), &[])?;
+    }
+
+    // Ensure BesoOptics mod folders exist
+    let _ = fs::create_dir_all(dst.join("mods").join("textures").join("custom-optics"));
+    let _ = fs::create_dir_all(dst.join("mods").join("platform").join("data"));
+    Ok(())
+}
+
+/// Offline fallback: if GitHub is unreachable, clone VISE locally from another healthy detected port.
+pub fn try_clone_vise_from_local_port(targets: &[PathBuf], all_detected: &[PathBuf]) -> Result<String, String> {
+    let donor = all_detected
+        .iter()
+        .find(|p| has_complete_vise(p) && !targets.iter().any(|t| t == *p))
+        .ok_or_else(|| "No other local port with VISE installed was found for offline fallback.".to_owned())?;
+
+    let mut installed = 0usize;
+    for dst in targets {
+        if dst.is_dir() {
+            copy_vise_from_source(donor, dst)?;
+            installed += 1;
+        }
+    }
+    if installed == 0 {
+        return Err("No valid target game folder selected.".into());
+    }
+    let donor_name = donor
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| donor.display().to_string());
+    Ok(format!(
+        "Cloned VISE locally from {donor_name} to {installed} port(s) (offline fallback) — restart GTA VI."
+    ))
+}
+
+#[cfg(windows)]
+fn download_and_extract_vise_bundle() -> Result<(String, PathBuf, PathBuf), String> {
+    let work = std::env::temp_dir().join(format!("beso_vise_install_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("Failed creating temp dir: {e}"))?;
+
+    // Uses curl.exe (fast, built into Windows 10/11) with Invoke-WebRequest fallback,
+    // and falls back to pinned v1.2.2 if GitHub API is rate-limited.
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$work = $env:BESO_VISE_WORK
+$ver = '1.2.2'
+$zipUrl = 'https://github.com/letilav0/VISE/releases/download/v1.2.2/VISE-Runner-Bundle-1.2.2-windows-x64.zip'
+$sumUrl = 'https://github.com/letilav0/VISE/releases/download/v1.2.2/SHA256SUMS.txt'
+try {
+    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/letilav0/VISE/releases/latest' -Headers @{'User-Agent'='BesoOptics'} -TimeoutSec 8
+    $t = ($rel.tag_name -replace '^v','')
+    $z = $rel.assets | Where-Object { $_.name -like 'VISE-Runner-Bundle-*-windows-x64.zip' } | Select-Object -First 1
+    $s = $rel.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+    if ($z -and $s) { $ver = $t; $zipUrl = $z.browser_download_url; $sumUrl = $s.browser_download_url }
+} catch {}
+
+$zipPath = Join-Path $work 'vise.zip'
+$sumPath = Join-Path $work 'SHA256SUMS.txt'
+$curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+if ($curl) {
+    & curl.exe -fsSL --connect-timeout 10 --max-time 90 $zipUrl -o $zipPath
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading VISE bundle ($LASTEXITCODE)" }
+    & curl.exe -fsSL --connect-timeout 10 --max-time 20 $sumUrl -o $sumPath
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading SHA256SUMS.txt ($LASTEXITCODE)" }
+} else {
+    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -TimeoutSec 90
+    Invoke-WebRequest -Uri $sumUrl -OutFile $sumPath -TimeoutSec 20
+}
+
+$actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$sums = (Get-Content $sumPath -Raw).ToLowerInvariant()
+if (-not $sums.Contains($actual)) {
+    throw "SHA-256 verification failed for VISE bundle ($actual)"
+}
+
+$ext = Join-Path $work 'extracted'
+Expand-Archive -Path $zipPath -DestinationPath $ext -Force
+$core = Get-ChildItem $ext -Recurse -Filter 'vise_core.dll' | Select-Object -First 1
+if (-not $core) { throw 'Extracted VISE bundle is missing vise_core.dll' }
+Write-Output "VISE_VER=$ver"
+Write-Output "VISE_ROOT=$($core.DirectoryName)"
+"#;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+        .env("BESO_VISE_WORK", &work)
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed launching PowerShell downloader: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let _ = fs::remove_dir_all(&work);
+        return Err(if stderr.is_empty() {
+            "VISE download failed (check internet/firewall).".into()
+        } else {
+            stderr.lines().next().unwrap_or("VISE download failed").to_owned()
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut ver = String::from("latest");
+    let mut root: Option<PathBuf> = None;
+    for line in stdout.lines() {
+        if let Some(v) = line.strip_prefix("VISE_VER=") {
+            ver = v.trim().to_owned();
+        } else if let Some(r) = line.strip_prefix("VISE_ROOT=") {
+            root = Some(PathBuf::from(r.trim()));
+        }
+    }
+    let root = root.ok_or_else(|| {
+        let _ = fs::remove_dir_all(&work);
+        "Could not locate extracted VISE root.".to_owned()
+    })?;
+    Ok((ver, root, work))
+}
+
+/// 1-click "You Do It" VISE installer with SHA-256 verification and automatic offline local-port fallback.
+pub fn install_vise_to_runners(targets: &[PathBuf], all_detected: &[PathBuf]) -> Result<String, String> {
+    if let Some(proc_name) = detect_running_runner() {
+        return Err(format!("Close {proc_name} first, then click You Do It again."));
+    }
+    let valid_targets: Vec<PathBuf> = targets.iter().filter(|p| p.is_dir()).cloned().collect();
+    if valid_targets.is_empty() {
+        return Err("Select a valid GTA VI runner folder first.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        match download_and_extract_vise_bundle() {
+            Ok((ver, src_root, work_dir)) => {
+                let mut res = Ok(());
+                for dst in &valid_targets {
+                    if let Err(e) = copy_vise_from_source(&src_root, dst) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                let _ = fs::remove_dir_all(&work_dir);
+                res?;
+                Ok(format!(
+                    "Installed VISE v{ver} (SHA-256 verified) to {} port(s) — restart GTA VI.",
+                    valid_targets.len()
+                ))
+            }
+            Err(net_err) => {
+                // Automatic offline fallback: clone VISE from another healthy port on this PC
+                match try_clone_vise_from_local_port(&valid_targets, all_detected) {
+                    Ok(msg) => Ok(msg),
+                    Err(_) => Err(format!(
+                        "Auto-install failed ({net_err}). Use 'Get VISE Manually' in Settings → Troubleshooting."
+                    )),
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = all_detected;
+        Err("1-click VISE auto-install is supported on Windows only.".into())
+    }
+}
+
 pub fn open_folder_in_explorer(dir: &Path) {
     let target = if dir.is_dir() {
         dir.to_path_buf()
@@ -301,7 +658,7 @@ pub fn open_folder_in_explorer(dir: &Path) {
     } else {
         return;
     };
-    let _ = std::process::Command::new("explorer.exe").arg(target).spawn();
+    let _ = Command::new("explorer.exe").arg(target).spawn();
 }
 
 #[cfg(test)]
@@ -309,19 +666,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostics_detects_xinput_off_and_stale_plugin() {
+    fn diagnostics_detects_xinput_off_stale_plugin_and_bad_dgtex() {
         let tmp = std::env::temp_dir().join("beso_diag_unit_test");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("plugins")).unwrap();
         fs::create_dir_all(tmp.join("menyooStuff").join("plugins")).unwrap();
+        fs::create_dir_all(tmp.join("mods").join("textures").join("custom-optics")).unwrap();
         fs::write(tmp.join("xinput1_4.dll.off"), b"stub").unwrap();
         fs::write(tmp.join("plugins").join("vise-textures.asi"), b"stub").unwrap();
         fs::write(tmp.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll"), b"stub").unwrap();
+        fs::write(tmp.join("mods").join("textures").join("custom-optics").join("broken.dgtex"), b"BAD").unwrap();
 
         let rep = run_diagnostics(&tmp, None);
         assert!(rep.has_issues());
+        assert!(rep.has_auto_fixes());
         assert!(rep.items.iter().any(|i| i.fix == Some(QuickFix::EnableXinputProxy)));
         assert!(rep.items.iter().any(|i| i.fix == Some(QuickFix::CleanStaleLivePlugin)));
+        assert!(rep.items.iter().any(|i| i.title.contains("Corrupted .dgtex")));
 
         fix_enable_xinput(&tmp).unwrap();
         fix_clean_stale_live_plugins(&tmp).unwrap();
@@ -329,5 +690,35 @@ mod tests {
         assert!(find_stale_live_plugins(&tmp).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_clone_fallback_and_xinput_rollback_work() {
+        let base = std::env::temp_dir().join("beso_vise_clone_unit_test");
+        let _ = fs::remove_dir_all(&base);
+        let donor = base.join("VODKA");
+        let target = base.join("darner");
+        fs::create_dir_all(donor.join("plugins")).unwrap();
+        fs::create_dir_all(donor.join("profiles")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        fs::write(donor.join("xinput1_4.dll"), b"vise-proxy").unwrap();
+        fs::write(donor.join("vise_core.dll"), b"vise-core").unwrap();
+        fs::write(donor.join("plugins").join("vise-textures.asi"), b"tex").unwrap();
+        fs::write(donor.join("plugins").join("vise-vfs.asi"), b"vfs").unwrap();
+        fs::write(donor.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        // Pre-existing non-VISE xinput1_4.dll in target must be backed up
+        fs::write(target.join("xinput1_4.dll"), b"orig-proxy").unwrap();
+
+        let msg = try_clone_vise_from_local_port(&[target.clone()], &[donor.clone(), target.clone()]).unwrap();
+        assert!(msg.contains("offline fallback"));
+        assert!(has_complete_vise(&target));
+        assert_eq!(fs::read(target.join("xinput1_4.dll")).unwrap(), b"vise-proxy");
+        assert_eq!(fs::read(target.join("xinput1_4.dll.pre-vise.bak")).unwrap(), b"orig-proxy");
+
+        rollback_vise_xinput(&target).unwrap();
+        assert_eq!(fs::read(target.join("xinput1_4.dll")).unwrap(), b"orig-proxy");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

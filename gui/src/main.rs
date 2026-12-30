@@ -26,8 +26,8 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText
 use image::{imageops::FilterType, RgbaImage};
 
 use diagnostics::{
-    fix_clean_stale_live_plugins, fix_enable_xinput, open_folder_in_explorer, run_diagnostics, CheckSeverity,
-    DiagnosticReport, QuickFix,
+    fix_clean_stale_live_plugins, fix_enable_xinput, install_vise_to_runners, open_folder_in_explorer,
+    rollback_vise_xinput, run_diagnostics, CheckSeverity, DiagnosticReport, QuickFix, VISE_RELEASES_URL,
 };
 use holo::{
     cache_vanilla_wsp_if_valid, find_vanilla_wsp, find_vanilla_wsp_across, patch_weapon_surface_presets,
@@ -102,6 +102,7 @@ enum SandboxPreviewOptic {
 
 enum WorkerDone {
     Applied { summary: String, elapsed_ms: u128 },
+    ViseInstalled { summary: String, elapsed_ms: u128 },
     Exported { path: PathBuf, elapsed_ms: u128 },
     Failed(String),
 }
@@ -284,6 +285,104 @@ impl BesoOpticsApp {
 
     fn refresh_diagnostics(&mut self) {
         self.diag_report = run_diagnostics(Path::new(self.runner_dir.trim()), self.wsp_source_path.as_deref());
+    }
+
+    fn all_detected_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.detected_ports.iter().map(|p| p.path.clone()).collect();
+        let cur = PathBuf::from(self.runner_dir.trim());
+        if !cur.as_os_str().is_empty() && !paths.iter().any(|p| p == &cur) {
+            paths.push(cur);
+        }
+        paths
+    }
+
+    fn start_vise_install(&mut self) {
+        if self.busy {
+            return;
+        }
+        let targets = self.target_runner_dirs();
+        if targets.is_empty() {
+            self.set_toast(STATUS_ERR, "Select your GTA VI game folder first.", false);
+            return;
+        }
+        let all_detected = self.all_detected_paths();
+        self.busy = true;
+        self.set_toast(pal().accent, "Installing VISE (downloading & verifying SHA-256)...", true);
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            match install_vise_to_runners(&targets, &all_detected) {
+                Ok(summary) => {
+                    let _ = tx.send(WorkerDone::ViseInstalled {
+                        summary,
+                        elapsed_ms: t0.elapsed().as_millis(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerDone::Failed(e));
+                }
+            }
+        });
+    }
+
+    fn try_auto_find_zmt(&mut self) -> bool {
+        let all = self.all_detected_paths();
+        if let Some(found) = find_vanilla_wsp_across(&all) {
+            self.wsp_source_path = Some(found);
+            self.refresh_diagnostics();
+            self.set_toast(STATUS_OK, "Auto-found & cached vanilla weapon_surface_presets.zmt!", false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn run_fix_all(&mut self) {
+        let runner = PathBuf::from(self.runner_dir.trim());
+        let mut notes: Vec<String> = Vec::new();
+        let mut need_vise = false;
+
+        for item in self.diag_report.items.clone() {
+            match item.fix {
+                Some(QuickFix::EnableXinputProxy) => match fix_enable_xinput(&runner) {
+                    Ok(_) => notes.push("re-enabled xinput1_4.dll".into()),
+                    Err(e) => {
+                        self.set_toast(STATUS_ERR, e, false);
+                        return;
+                    }
+                },
+                Some(QuickFix::CleanStaleLivePlugin) => match fix_clean_stale_live_plugins(&runner) {
+                    Ok(_) => notes.push("cleaned stale live plugins".into()),
+                    Err(e) => {
+                        self.set_toast(STATUS_ERR, e, false);
+                        return;
+                    }
+                },
+                Some(QuickFix::AutoFindZmt) => {
+                    if self.try_auto_find_zmt() {
+                        notes.push("cached vanilla .zmt".into());
+                    }
+                }
+                Some(QuickFix::InstallVise) => {
+                    need_vise = true;
+                }
+                _ => {}
+            }
+        }
+
+        self.refresh_diagnostics();
+        if need_vise {
+            self.start_vise_install();
+        } else if !notes.is_empty() {
+            self.set_toast(STATUS_OK, format!("Auto-fixed: {}.", notes.join(", ")), false);
+        } else {
+            self.set_toast(
+                STATUS_WARN,
+                "No automatic fixes left — pick vanilla .zmt manually if needed.",
+                false,
+            );
+        }
     }
 
     fn set_toast(&mut self, color: Color32, text: impl Into<String>, sticky: bool) {
@@ -1123,9 +1222,12 @@ impl BesoOpticsApp {
             "All Checks OK"
         };
         let mut pending_fix: Option<QuickFix> = None;
+        let mut trigger_fix_all = false;
         let mut trigger_recheck = false;
         let mut trigger_copy_report = false;
         let mut trigger_open_mods = false;
+        let mut trigger_open_vise_manual = false;
+        let mut trigger_rollback_xinput = false;
 
         surface_card(ui, "Troubleshooting & Health Check", Some(diag_badge), |ui| {
             for (idx, item) in self.diag_report.items.iter().enumerate() {
@@ -1145,12 +1247,19 @@ impl BesoOpticsApp {
                     if let Some(fix) = item.fix {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn_lbl = match fix {
-                                QuickFix::EnableXinputProxy => "Re-enable",
-                                QuickFix::CleanStaleLivePlugin => "Clean Up",
-                                QuickFix::OpenViseReleases => "Get VISE",
+                                QuickFix::InstallVise
+                                | QuickFix::EnableXinputProxy
+                                | QuickFix::CleanStaleLivePlugin
+                                | QuickFix::AutoFindZmt => "You Do It",
                                 QuickFix::SelectZmtFile => "Select .zmt",
                             };
-                            if secondary_button(ui, &format!("diag_fix_{idx}"), btn_lbl, true, Vec2::new(78.0, 24.0)) {
+                            let enabled = !self.busy;
+                            let clicked = if matches!(fix, QuickFix::InstallVise) {
+                                primary_button(ui, &format!("diag_fix_{idx}"), btn_lbl, enabled, Vec2::new(82.0, 24.0))
+                            } else {
+                                secondary_button(ui, &format!("diag_fix_{idx}"), btn_lbl, enabled, Vec2::new(82.0, 24.0))
+                            };
+                            if clicked {
                                 pending_fix = Some(fix);
                             }
                         });
@@ -1160,22 +1269,80 @@ impl BesoOpticsApp {
             }
 
             hairline_sep(ui);
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "diag_recheck", "Re-check", true, Vec2::new(76.0, 25.0)) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                if self.diag_report.has_auto_fixes()
+                    && primary_button(ui, "diag_fix_all", "Fix All (You Do It)", !self.busy, Vec2::new(124.0, 25.0))
+                {
+                    trigger_fix_all = true;
+                }
+                if secondary_button(ui, "diag_recheck", "Re-check", true, Vec2::new(72.0, 25.0)) {
                     trigger_recheck = true;
                 }
-                if secondary_button(ui, "diag_open_mods", "Open Mods Folder", true, Vec2::new(120.0, 25.0)) {
+                if secondary_button(ui, "diag_open_mods", "Mods Folder", true, Vec2::new(92.0, 25.0)) {
                     trigger_open_mods = true;
                 }
-                if secondary_button(ui, "diag_copy", "Copy Report", true, Vec2::new(90.0, 25.0)) {
+                if secondary_button(ui, "diag_copy", "Copy Report", true, Vec2::new(86.0, 25.0)) {
                     trigger_copy_report = true;
+                }
+                if secondary_button(ui, "diag_vise_manual", "Manual VISE DL", true, Vec2::new(104.0, 25.0)) {
+                    trigger_open_vise_manual = true;
+                }
+                if self.diag_report.has_xinput_backup
+                    && secondary_button(ui, "diag_rollback", "Rollback xinput", !self.busy, Vec2::new(106.0, 25.0))
+                {
+                    trigger_rollback_xinput = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(
+                RichText::new("Troubleshooting & Fallbacks Guide")
+                    .size(11.0)
+                    .strong()
+                    .color(tp.text_secondary),
+            )
+            .id_salt("diag_troubleshoot_guide")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (q, a) in [
+                    (
+                        "Reticles don't show in-game",
+                        "Click 'You Do It' to install VISE, then restart GTA VI. Check that xinput1_4.dll isn't renamed .off or quarantined by Windows Security.",
+                    ),
+                    (
+                        "Shapes work, but red-dot color/size stays default",
+                        "Needs vise-vfs.asi (included in You Do It) + a cached vanilla weapon_surface_presets.zmt.",
+                    ),
+                    (
+                        "Offline or GitHub blocked during You Do It",
+                        "BesoOptics automatically clones VISE from any other healthy port (e.g. VODKA -> Darner). If none exist, use 'Manual VISE DL' to grab the zip.",
+                    ),
+                    (
+                        "Game won't boot after installing VISE",
+                        "Click 'Rollback xinput' above to restore xinput1_4.dll.pre-vise.bak, or add an exclusion for your runner folder in Windows Security.",
+                    ),
+                    (
+                        "Running Darner + Kerosene / other mods",
+                        "You Do It preserves your existing ViceHook.dll, vise.ini, and Kerosene files automatically.",
+                    ),
+                ] {
+                    ui.label(RichText::new(format!("• {q}")).size(10.5).strong().color(tp.text_primary));
+                    ui.label(RichText::new(format!("  {a}")).size(10.0).color(tp.text_tertiary));
                 }
             });
         });
 
+        if trigger_fix_all {
+            self.run_fix_all();
+        }
         if let Some(fix) = pending_fix {
             let runner = PathBuf::from(self.runner_dir.trim());
             match fix {
+                QuickFix::InstallVise => {
+                    self.start_vise_install();
+                }
                 QuickFix::EnableXinputProxy => match fix_enable_xinput(&runner) {
                     Ok(m) => self.set_toast(STATUS_OK, m, false),
                     Err(e) => self.set_toast(STATUS_ERR, e, false),
@@ -1184,8 +1351,29 @@ impl BesoOpticsApp {
                     Ok(m) => self.set_toast(STATUS_OK, m, false),
                     Err(e) => self.set_toast(STATUS_ERR, e, false),
                 },
-                QuickFix::OpenViseReleases => {
-                    open_url_in_browser("https://github.com/recompdev/vise/releases");
+                QuickFix::AutoFindZmt => {
+                    if !self.try_auto_find_zmt() {
+                        #[cfg(windows)]
+                        if let Some(p) = win_dialogs::pick_zmt_file() {
+                            match cache_vanilla_wsp_if_valid(&p) {
+                                Some(cached) => {
+                                    self.wsp_source_path = Some(cached);
+                                    self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                                }
+                                None => self.set_toast(
+                                    STATUS_ERR,
+                                    "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
+                                    false,
+                                ),
+                            }
+                        } else {
+                            self.set_toast(
+                                STATUS_WARN,
+                                "No vanilla .zmt found in detected ports — select it manually once.",
+                                false,
+                            );
+                        }
+                    }
                 }
                 QuickFix::SelectZmtFile => {
                     #[cfg(windows)]
@@ -1203,6 +1391,17 @@ impl BesoOpticsApp {
                         }
                     }
                 }
+            }
+            self.refresh_diagnostics();
+        }
+        if trigger_open_vise_manual {
+            open_url_in_browser(VISE_RELEASES_URL);
+        }
+        if trigger_rollback_xinput {
+            let runner = PathBuf::from(self.runner_dir.trim());
+            match rollback_vise_xinput(&runner) {
+                Ok(m) => self.set_toast(STATUS_OK, m, false),
+                Err(e) => self.set_toast(STATUS_ERR, e, false),
             }
             self.refresh_diagnostics();
         }
@@ -1784,32 +1983,43 @@ impl BesoOpticsApp {
 
             if self.wsp_source_path.is_none() {
                 hairline_sep(ui);
+                let mut trigger_auto_zmt = false;
+                let mut trigger_pick_zmt = false;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Select vanilla weapon_surface_presets.zmt for color & size")
+                        RichText::new("Needs vanilla weapon_surface_presets.zmt for color & size")
                             .size(10.5)
                             .color(STATUS_WARN),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, "btn_zmt", "Select .zmt", true, Vec2::new(84.0, 24.0)) {
-                            #[cfg(windows)]
-                            if let Some(p) = win_dialogs::pick_zmt_file() {
-                                match cache_vanilla_wsp_if_valid(&p) {
-                                    Some(cached) => {
-                                        self.wsp_source_path = Some(cached);
-                                        self.refresh_diagnostics();
-                                        self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
-                                    }
-                                    None => self.set_toast(
-                                        STATUS_ERR,
-                                        "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
-                                        false,
-                                    ),
-                                }
-                            }
+                        if secondary_button(ui, "btn_zmt", "Browse", true, Vec2::new(66.0, 24.0)) {
+                            trigger_pick_zmt = true;
+                        }
+                        if primary_button(ui, "btn_zmt_auto", "You Do It", !self.busy, Vec2::new(78.0, 24.0)) {
+                            trigger_auto_zmt = true;
                         }
                     });
                 });
+                if trigger_auto_zmt && !self.try_auto_find_zmt() {
+                    trigger_pick_zmt = true;
+                }
+                if trigger_pick_zmt {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::pick_zmt_file() {
+                        match cache_vanilla_wsp_if_valid(&p) {
+                            Some(cached) => {
+                                self.wsp_source_path = Some(cached);
+                                self.refresh_diagnostics();
+                                self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                            }
+                            None => self.set_toast(
+                                STATUS_ERR,
+                                "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
+                                false,
+                            ),
+                        }
+                    }
+                }
             }
         });
 
@@ -2070,23 +2280,60 @@ impl BesoOpticsApp {
             }
 
             ui.add_space(5.0);
-            let runner_path = Path::new(self.runner_dir.trim());
-            let has_tex = has_texture_loader(runner_path);
-            let has_vfs = has_vfs_loader(runner_path);
+            let runner_path = PathBuf::from(self.runner_dir.trim());
+            let has_tex = has_texture_loader(&runner_path);
+            let has_vfs = has_vfs_loader(&runner_path);
             let xinput_off = runner_path.join("xinput1_4.dll.off").is_file()
                 && !runner_path.join("xinput1_4.dll").is_file();
-            let (col, msg) = if !runner_path.is_dir() {
-                (STATUS_ERR, "Game folder not found")
+            let (col, msg, quick_action): (Color32, &str, Option<&str>) = if !runner_path.is_dir() {
+                (STATUS_ERR, "Game folder not found", None)
             } else if xinput_off {
-                (STATUS_WARN, "xinput1_4.dll is disabled (.off)")
+                (STATUS_WARN, "xinput1_4.dll is disabled (.off)", Some("enable_xinput"))
             } else if has_tex && has_vfs {
-                (STATUS_OK, "Ready to install")
+                (STATUS_OK, "Ready to install", None)
             } else if has_tex {
-                (STATUS_OK, "Texture loader ready (add vise-vfs.asi for color & size)")
+                (
+                    STATUS_OK,
+                    "Texture loader ready (add vise-vfs.asi for color & size)",
+                    Some("install_vise"),
+                )
             } else {
-                (STATUS_WARN, "Install VISE or texswap.asi in game folder")
+                (STATUS_WARN, "Install VISE or texswap.asi in game folder", Some("install_vise"))
             };
-            ui.label(RichText::new(msg).size(11.0).color(col));
+            let mut trigger_card_action: Option<&str> = None;
+            let mut trigger_card_troubleshoot = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(msg).size(11.0).color(col));
+                if let Some(act) = quick_action {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, "btn_card_help", "Help", true, Vec2::new(48.0, 22.0)) {
+                            trigger_card_troubleshoot = true;
+                        }
+                        if primary_button(ui, "btn_card_you_do_it", "You Do It", !self.busy, Vec2::new(78.0, 22.0)) {
+                            trigger_card_action = Some(act);
+                        }
+                    });
+                }
+            });
+            if let Some(act) = trigger_card_action {
+                match act {
+                    "enable_xinput" => {
+                        match fix_enable_xinput(&runner_path) {
+                            Ok(m) => self.set_toast(STATUS_OK, m, false),
+                            Err(e) => self.set_toast(STATUS_ERR, e, false),
+                        }
+                        self.refresh_diagnostics();
+                    }
+                    "install_vise" => {
+                        self.start_vise_install();
+                    }
+                    _ => {}
+                }
+            }
+            if trigger_card_troubleshoot {
+                self.settings_open = true;
+                self.refresh_diagnostics();
+            }
         });
     }
 }
@@ -2120,6 +2367,10 @@ impl eframe::App for BesoOpticsApp {
                 self.worker_rx = None;
                 match done {
                     WorkerDone::Applied { summary, elapsed_ms } => {
+                        self.refresh_diagnostics();
+                        self.set_toast(STATUS_OK, format!("{summary} ({elapsed_ms} ms)"), false);
+                    }
+                    WorkerDone::ViseInstalled { summary, elapsed_ms } => {
                         self.refresh_diagnostics();
                         self.set_toast(STATUS_OK, format!("{summary} ({elapsed_ms} ms)"), false);
                     }

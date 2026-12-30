@@ -377,20 +377,22 @@ fn draw_optic_stage_common(
 
     let (sway_yaw, sway_pitch) = if toggles.sway_enabled {
         let t = cache.sway_time;
-        ((t * 1.15).sin() * 1.8, (t * 2.30).sin() * 1.1)
+        ((t * 1.15).sin() * 2.2, (t * 2.30).sin() * 1.3)
     } else {
         (0.0, 0.0)
     };
-    let eff_yaw = cache.anim_yaw_deg + sway_yaw + cache.recoil_yaw_deg;
-    let eff_pitch = cache.anim_pitch_deg + sway_pitch + cache.recoil_pitch_deg;
+    let gun_yaw = sway_yaw + cache.recoil_yaw_deg;
+    let gun_pitch = sway_pitch + cache.recoil_pitch_deg;
     let eff_zoom = (cache.anim_zoom + cache.recoil_zoom_kick).clamp(0.60, 2.55);
 
     let ppp = ui.ctx().pixels_per_point();
     let params = GlSceneParams {
         kind,
         backdrop,
-        yaw_rad: eff_yaw.to_radians(),
-        pitch_rad: eff_pitch.to_radians(),
+        yaw_rad: cache.anim_yaw_deg.to_radians(),
+        pitch_rad: cache.anim_pitch_deg.to_radians(),
+        gun_yaw_rad: gun_yaw.to_radians(),
+        gun_pitch_rad: gun_pitch.to_radians(),
         cam_zoom: eff_zoom,
         reticle_lens_frac: ret_lens_frac,
         reticle_tex_id: reticle_tex.map(|t| t.id()),
