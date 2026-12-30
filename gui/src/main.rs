@@ -2,6 +2,7 @@
 #![deny(warnings)]
 
 mod dgtex;
+mod diagnostics;
 mod gl_viewport;
 mod holo;
 mod logo;
@@ -9,6 +10,7 @@ mod mesh3d;
 mod reticle;
 mod sandbox;
 mod theme;
+mod updater;
 mod viewport;
 mod widgets;
 #[cfg(windows)]
@@ -23,19 +25,24 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use image::{imageops::FilterType, RgbaImage};
 
+use diagnostics::{
+    fix_clean_stale_live_plugins, fix_enable_xinput, open_folder_in_explorer, run_diagnostics, CheckSeverity,
+    DiagnosticReport, QuickFix,
+};
 use holo::{
-    find_vanilla_wsp, patch_weapon_surface_presets, render_holo_mask, render_holo_preview, write_live_ini,
-    HoloConfig, HoloStyle, ALL_HOLO_FILENAMES, LIVE_PACK_SLOTS,
+    cache_vanilla_wsp_if_valid, find_vanilla_wsp, find_vanilla_wsp_across, patch_weapon_surface_presets,
+    render_holo_mask, render_holo_preview, HoloConfig, HoloStyle, ALL_HOLO_FILENAMES, LIVE_PACK_SLOTS,
 };
 use reticle::{auto_crop_transform, load_custom_png, render_reticle, PngTransform, ReticleConfig, ReticleStyle};
 use sandbox::{
-    draw_symmetry_canvas_widget, render_sandbox_holo_mask, render_sandbox_scope_rgba, ArmsMode, DrawSymmetry,
-    RingMode, SandboxConfig, SandboxTemplate,
+    draw_symmetry_canvas_widget, render_sandbox_holo_mask, render_sandbox_scope_rgba, ArmsMode, CanvasHistory,
+    DrawSymmetry, PadInteractState, PadTool, RingMode, SandboxConfig, SandboxTemplate,
 };
 use theme::{
     current_theme, lerp_color, paint_top_ribbon, pal, set_theme, UiTheme, ANIM_SECS, HAIRLINE, STATUS_ERR, STATUS_OK,
     STATUS_WARN,
 };
+use updater::{open_url_in_browser, spawn_update_check, UpdateStatus, CURRENT_VERSION, REPO_RELEASES_URL};
 use viewport::{
     draw_holo_stage, draw_scope_stage, hairline_sep, projected_reticle_fraction, Backdrop, OpticModel,
     ScopeMagnification, ViewportCache, ViewportToggles,
@@ -116,7 +123,6 @@ struct DetectedPort {
 struct AppSettings {
     theme: UiTheme,
     default_3d: bool,
-    install_live_plugin: bool,
 }
 
 impl Default for AppSettings {
@@ -124,7 +130,6 @@ impl Default for AppSettings {
         Self {
             theme: UiTheme::ViceSunset,
             default_3d: true,
-            install_live_plugin: true,
         }
     }
 }
@@ -172,7 +177,9 @@ struct BesoOpticsApp {
     sandbox_holo_tex: Option<egui::TextureHandle>,
     sandbox_scope_tex: Option<egui::TextureHandle>,
     last_rendered_sandbox: Option<(SandboxConfig, SandboxPreviewOptic, bool)>,
-    sandbox_last_drag: Option<[f32; 2]>,
+    sandbox_history: CanvasHistory,
+    sandbox_pad: PadInteractState,
+    sandbox_import_code: String,
     sandbox_draw_open: bool,
 
     // Universal Ports & Trainers
@@ -180,6 +187,9 @@ struct BesoOpticsApp {
     apply_all_ports: bool,
     runner_dir: String,
     presets_dir: PathBuf,
+    diag_report: DiagnosticReport,
+    update_rx: Option<Receiver<UpdateStatus>>,
+    update_status: Option<UpdateStatus>,
 
     busy: bool,
     worker_rx: Option<Receiver<WorkerDone>>,
@@ -194,13 +204,19 @@ impl BesoOpticsApp {
         let logo_tex = logo::load_header_logo_tex(&cc.egui_ctx);
 
         let detected_ports = detect_all_runners();
+        let all_runner_paths: Vec<PathBuf> = detected_ports.iter().map(|p| p.path.clone()).collect();
         let primary_runner = detected_ports.first().map(|p| p.path.clone());
-        let wsp_source_path = primary_runner
-            .as_deref()
-            .and_then(find_vanilla_wsp)
-            .or_else(|| find_vanilla_wsp(Path::new("")));
-        let runner = primary_runner.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let wsp_source_path = find_vanilla_wsp_across(&all_runner_paths);
+        if let Some(p) = &wsp_source_path {
+            let _ = cache_vanilla_wsp_if_valid(p);
+        }
+        let runner = primary_runner
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let presets_dir = locate_presets_dir();
+        let diag_report = run_diagnostics(Path::new(&runner), wsp_source_path.as_deref());
+        let update_rx = Some(spawn_update_check());
 
         Self {
             logo_tex,
@@ -215,6 +231,7 @@ impl BesoOpticsApp {
                 show_guides: false,
                 show_target: false,
                 show_bc4: false,
+                sway_enabled: false,
             },
             vp_cache: ViewportCache::default(),
 
@@ -247,17 +264,26 @@ impl BesoOpticsApp {
             sandbox_holo_tex: None,
             sandbox_scope_tex: None,
             last_rendered_sandbox: None,
-            sandbox_last_drag: None,
+            sandbox_history: CanvasHistory::default(),
+            sandbox_pad: PadInteractState::default(),
+            sandbox_import_code: String::new(),
             sandbox_draw_open: true,
 
             apply_all_ports: detected_ports.len() > 1,
             detected_ports,
             runner_dir: runner,
             presets_dir,
+            diag_report,
+            update_rx,
+            update_status: None,
             busy: false,
             worker_rx: None,
             toast: None,
         }
+    }
+
+    fn refresh_diagnostics(&mut self) {
+        self.diag_report = run_diagnostics(Path::new(self.runner_dir.trim()), self.wsp_source_path.as_deref());
     }
 
     fn set_toast(&mut self, color: Color32, text: impl Into<String>, sticky: bool) {
@@ -512,8 +538,6 @@ impl BesoOpticsApp {
 
         let cfg = self.holo_cfg.clone();
         let custom_png = self.holo_custom_png.clone();
-        let presets_dir = self.presets_dir.clone();
-        let deploy_live = self.settings.install_live_plugin;
         let wsp_src = self
             .wsp_source_path
             .clone()
@@ -545,14 +569,7 @@ impl BesoOpticsApp {
                     }
                 }
 
-                deploy_holo_files_to_runners(
-                    &encoded_files,
-                    &cfg,
-                    &runners,
-                    &presets_dir,
-                    wsp_src.as_deref(),
-                    deploy_live,
-                )
+                deploy_holo_files_to_runners(&encoded_files, &cfg, &runners, wsp_src.as_deref())
             })();
 
             let msg = match res {
@@ -578,7 +595,6 @@ impl BesoOpticsApp {
         let presets_dir = self.presets_dir.clone();
         let install_glass = self.install_clear_glass;
         let install_brands = self.install_real_brands;
-        let deploy_live = self.settings.install_live_plugin;
         let wsp_src = self
             .wsp_source_path
             .clone()
@@ -605,14 +621,7 @@ impl BesoOpticsApp {
                     for (filename, key) in all_targets {
                         encoded.push((filename, dgtex::encode_holo_reticle_dgtex(key, &mask)));
                     }
-                    let s = deploy_holo_files_to_runners(
-                        &encoded,
-                        &holo_equiv,
-                        &runners,
-                        &presets_dir,
-                        wsp_src.as_deref(),
-                        deploy_live,
-                    )?;
+                    let s = deploy_holo_files_to_runners(&encoded, &holo_equiv, &runners, wsp_src.as_deref())?;
                     parts.push(s);
                 }
                 if matches!(target, SandboxTarget::Scopes | SandboxTarget::Both) {
@@ -756,6 +765,7 @@ impl BesoOpticsApp {
         }
 
         if removed_any {
+            self.refresh_diagnostics();
             self.set_toast(STATUS_OK, "Restored default GTA VI optics — restart game.", false);
         } else {
             self.set_toast(pal().text_secondary, "Already using default GTA VI optics.", false);
@@ -785,8 +795,8 @@ impl BesoOpticsApp {
                     ui.add_space(4.0);
                     ui.label(RichText::new("BesoOptics").size(17.0).strong().color(tp.text_primary));
 
-                    // Clean version pill badge inspired by the banner (`GTA VI • v2.2`)
-                    let badge_txt = "GTA VI · v2.2";
+                    // Clean version pill badge inspired by the banner (`GTA VI · v2.3`)
+                    let badge_txt = "GTA VI · v2.3";
                     let galley = ui
                         .painter()
                         .layout_no_wrap(badge_txt.into(), FontId::monospace(10.0), tp.text_secondary);
@@ -798,9 +808,37 @@ impl BesoOpticsApp {
                         tp.text_secondary,
                     );
 
+                    // Subtle clickable GitHub update pill when a newer release is available
+                    if let Some(UpdateStatus::UpdateAvailable { latest_tag, url }) = self.update_status.clone() {
+                        ui.add_space(4.0);
+                        let upd_txt = format!("Update {latest_tag}");
+                        let ug = ui
+                            .painter()
+                            .layout_no_wrap(upd_txt, FontId::proportional(10.5), Color32::WHITE);
+                        let (ur, uresp) = ui.allocate_exact_size(Vec2::new(ug.size().x + 16.0, 20.0), Sense::click());
+                        let fill = if uresp.hovered() { tp.accent_hover } else { tp.accent };
+                        ui.painter().rect_filled(ur, CornerRadius::same(10), fill);
+                        ui.painter().galley(
+                            Pos2::new(ur.left() + 8.0, ur.center().y - ug.size().y * 0.5),
+                            ug,
+                            Color32::WHITE,
+                        );
+                        if uresp.on_hover_text("Open latest BesoOptics release on GitHub").clicked() {
+                            open_url_in_browser(&url);
+                        }
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_gear_button(ui, "btn_header_settings", self.settings_open) {
+                        if icon_gear_button(
+                            ui,
+                            "btn_header_settings",
+                            self.settings_open,
+                            self.diag_report.has_issues(),
+                        ) {
                             self.settings_open = !self.settings_open;
+                            if self.settings_open {
+                                self.refresh_diagnostics();
+                            }
                         }
                         ui.add_space(6.0);
                         if compact_segmented(
@@ -1063,7 +1101,7 @@ impl BesoOpticsApp {
 
         ui.add_space(8.0);
 
-        surface_card(ui, "Preferences & Trainer Plugin", None, |ui| {
+        surface_card(ui, "Viewport Preferences", None, |ui| {
             if ios_switch_row(
                 ui,
                 "pref_default_3d",
@@ -1074,16 +1112,160 @@ impl BesoOpticsApp {
                 self.vp_toggles.mode_3d = self.settings.default_3d;
                 save_app_settings(&self.settings);
             }
-            hairline_sep(ui);
-            if ios_switch_row(
-                ui,
-                "pref_live_plugin",
-                "Install BesoOptics Live Trainer Plugin",
-                Some("Crash-safe v2.2 Menyoo & ASI color/scale/glow tuner (F9 / F11)"),
-                &mut self.settings.install_live_plugin,
-            ) {
-                save_app_settings(&self.settings);
+        });
+
+        ui.add_space(8.0);
+
+        // Built-in Troubleshooting & Health Diagnostics card
+        let diag_badge = if self.diag_report.has_issues() {
+            "Action Needed"
+        } else {
+            "All Checks OK"
+        };
+        let mut pending_fix: Option<QuickFix> = None;
+        let mut trigger_recheck = false;
+        let mut trigger_copy_report = false;
+        let mut trigger_open_mods = false;
+
+        surface_card(ui, "Troubleshooting & Health Check", Some(diag_badge), |ui| {
+            for (idx, item) in self.diag_report.items.iter().enumerate() {
+                let dot_col = match item.severity {
+                    CheckSeverity::Ok => STATUS_OK,
+                    CheckSeverity::Warn => STATUS_WARN,
+                    CheckSeverity::Error => STATUS_ERR,
+                };
+                ui.horizontal(|ui| {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.6, dot_col);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(&item.title).size(11.5).strong().color(tp.text_primary));
+                        ui.label(RichText::new(&item.detail).size(10.5).color(tp.text_tertiary));
+                    });
+                    if let Some(fix) = item.fix {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_lbl = match fix {
+                                QuickFix::EnableXinputProxy => "Re-enable",
+                                QuickFix::CleanStaleLivePlugin => "Clean Up",
+                                QuickFix::OpenViseReleases => "Get VISE",
+                                QuickFix::SelectZmtFile => "Select .zmt",
+                            };
+                            if secondary_button(ui, &format!("diag_fix_{idx}"), btn_lbl, true, Vec2::new(78.0, 24.0)) {
+                                pending_fix = Some(fix);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
             }
+
+            hairline_sep(ui);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "diag_recheck", "Re-check", true, Vec2::new(76.0, 25.0)) {
+                    trigger_recheck = true;
+                }
+                if secondary_button(ui, "diag_open_mods", "Open Mods Folder", true, Vec2::new(120.0, 25.0)) {
+                    trigger_open_mods = true;
+                }
+                if secondary_button(ui, "diag_copy", "Copy Report", true, Vec2::new(90.0, 25.0)) {
+                    trigger_copy_report = true;
+                }
+            });
+        });
+
+        if let Some(fix) = pending_fix {
+            let runner = PathBuf::from(self.runner_dir.trim());
+            match fix {
+                QuickFix::EnableXinputProxy => match fix_enable_xinput(&runner) {
+                    Ok(m) => self.set_toast(STATUS_OK, m, false),
+                    Err(e) => self.set_toast(STATUS_ERR, e, false),
+                },
+                QuickFix::CleanStaleLivePlugin => match fix_clean_stale_live_plugins(&runner) {
+                    Ok(m) => self.set_toast(STATUS_OK, m, false),
+                    Err(e) => self.set_toast(STATUS_ERR, e, false),
+                },
+                QuickFix::OpenViseReleases => {
+                    open_url_in_browser("https://github.com/recompdev/vise/releases");
+                }
+                QuickFix::SelectZmtFile => {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::pick_zmt_file() {
+                        match cache_vanilla_wsp_if_valid(&p) {
+                            Some(cached) => {
+                                self.wsp_source_path = Some(cached);
+                                self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                            }
+                            None => self.set_toast(
+                                STATUS_ERR,
+                                "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
+                                false,
+                            ),
+                        }
+                    }
+                }
+            }
+            self.refresh_diagnostics();
+        }
+        if trigger_recheck {
+            self.refresh_diagnostics();
+            self.set_toast(tp.accent, "Diagnostics refreshed.", false);
+        }
+        if trigger_open_mods {
+            let mods_dir = PathBuf::from(self.runner_dir.trim()).join("mods").join("textures").join("custom-optics");
+            open_folder_in_explorer(&mods_dir);
+        }
+        if trigger_copy_report {
+            let txt = self.diag_report.format_support_report(Path::new(self.runner_dir.trim()));
+            ui.ctx().copy_text(txt);
+            self.set_toast(STATUS_OK, "Copied diagnostic report to clipboard.", false);
+        }
+
+        ui.add_space(8.0);
+
+        // GitHub Auto-Update Checker card
+        let ver_badge = format!("v{CURRENT_VERSION}");
+        surface_card(ui, "Updates", Some(&ver_badge), |ui| {
+            let (status_col, status_txt, dl_url) = match &self.update_status {
+                Some(UpdateStatus::UpToDate { latest_tag }) => {
+                    (STATUS_OK, format!("Up to date ({latest_tag})"), None)
+                }
+                Some(UpdateStatus::UpdateAvailable { latest_tag, url }) => (
+                    tp.accent,
+                    format!("New version available: {latest_tag}"),
+                    Some(url.clone()),
+                ),
+                Some(UpdateStatus::OfflineOrError(e)) => (tp.text_tertiary, format!("Check skipped: {e}"), None),
+                None => (
+                    tp.text_tertiary,
+                    if self.update_rx.is_some() {
+                        "Checking GitHub Releases…".into()
+                    } else {
+                        "Not checked yet".into()
+                    },
+                    None,
+                ),
+            };
+            ui.label(RichText::new(status_txt).size(11.5).color(status_col));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if secondary_button(
+                    ui,
+                    "btn_check_upd",
+                    "Check for Updates",
+                    self.update_rx.is_none(),
+                    Vec2::new(126.0, 26.0),
+                ) {
+                    self.update_status = None;
+                    self.update_rx = Some(spawn_update_check());
+                }
+                if let Some(url) = dl_url {
+                    if primary_button(ui, "btn_dl_upd", "Download Update", true, Vec2::new(126.0, 26.0)) {
+                        open_url_in_browser(&url);
+                    }
+                } else if secondary_button(ui, "btn_open_rel", "GitHub Releases", true, Vec2::new(114.0, 26.0)) {
+                    open_url_in_browser(REPO_RELEASES_URL);
+                }
+            });
         });
 
         ui.add_space(8.0);
@@ -1147,6 +1329,30 @@ impl BesoOpticsApp {
                             Ok(()) => self.set_toast(STATUS_OK, format!("Saved PNG -> {}", p.display()), false),
                             Err(e) => self.set_toast(STATUS_ERR, format!("PNG export failed: {e}"), false),
                         }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "sb_copy_code", "Copy Code", true, Vec2::new(82.0, 25.0)) {
+                    let code = self.sandbox_cfg.encode_share_code();
+                    ui.ctx().copy_text(code);
+                    self.set_toast(STATUS_OK, "Copied BESO1 share code to clipboard.", false);
+                }
+                let edit = egui::TextEdit::singleline(&mut self.sandbox_import_code)
+                    .desired_width((ui.available_width() - 68.0).max(80.0))
+                    .hint_text("Paste BESO1-... code");
+                ui.add(edit);
+                if secondary_button(ui, "sb_imp_code", "Import", true, Vec2::new(58.0, 25.0)) {
+                    match SandboxConfig::decode_share_code(&self.sandbox_import_code) {
+                        Ok(cfg) => {
+                            self.sandbox_history.push(&self.sandbox_cfg.canvas);
+                            self.sandbox_cfg = cfg;
+                            self.sandbox_import_code.clear();
+                            self.set_toast(STATUS_OK, "Imported crosshair share code.", false);
+                        }
+                        Err(e) => self.set_toast(STATUS_ERR, e, false),
                     }
                 }
             });
@@ -1388,7 +1594,7 @@ impl BesoOpticsApp {
 
         ui.add_space(8.0);
 
-        surface_card(ui, "Freehand Symmetry Pad", Some("Left=Draw · Right=Erase"), |ui| {
+        surface_card(ui, "Freehand Symmetry Pad", Some("Ctrl+Z Undo · Shift=Snap"), |ui| {
             collapsible_section(ui, "sb_draw_acc", "Open Mirror Drawing Canvas", &mut self.sandbox_draw_open, |ui| {
                 segmented_control(
                     ui,
@@ -1404,18 +1610,42 @@ impl BesoOpticsApp {
                     false,
                 );
                 ui.add_space(5.0);
+                segmented_control(
+                    ui,
+                    "sb_pad_tool",
+                    &mut self.sandbox_cfg.tool,
+                    &[
+                        (PadTool::Brush, "Brush"),
+                        (PadTool::Line, "Line"),
+                        (PadTool::Ring, "Ring"),
+                        (PadTool::Eraser, "Eraser"),
+                    ],
+                    25.0,
+                    false,
+                );
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    compact_segmented(
+                    if secondary_button(
                         ui,
-                        "sb_brush_mode",
-                        &mut self.sandbox_cfg.eraser,
-                        &[(false, "Brush"), (true, "Eraser")],
-                        66.0,
-                        25.0,
-                        false,
-                    );
+                        "sb_undo",
+                        "Undo",
+                        self.sandbox_history.can_undo(),
+                        Vec2::new(60.0, 24.0),
+                    ) {
+                        self.sandbox_history.undo(&mut self.sandbox_cfg.canvas);
+                    }
+                    if secondary_button(
+                        ui,
+                        "sb_redo",
+                        "Redo",
+                        self.sandbox_history.can_redo(),
+                        Vec2::new(60.0, 24.0),
+                    ) {
+                        self.sandbox_history.redo(&mut self.sandbox_cfg.canvas);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, "sb_clear_pad", "Clear Pad", true, Vec2::new(78.0, 25.0)) {
+                        if secondary_button(ui, "sb_clear_pad", "Clear Pad", true, Vec2::new(78.0, 24.0)) {
+                            self.sandbox_history.push(&self.sandbox_cfg.canvas);
                             self.sandbox_cfg.clear_canvas();
                         }
                     });
@@ -1431,7 +1661,12 @@ impl BesoOpticsApp {
                     "px",
                 );
                 ui.add_space(6.0);
-                draw_symmetry_canvas_widget(ui, &mut self.sandbox_cfg, &mut self.sandbox_last_drag);
+                draw_symmetry_canvas_widget(
+                    ui,
+                    &mut self.sandbox_cfg,
+                    &mut self.sandbox_history,
+                    &mut self.sandbox_pad,
+                );
             });
         });
     }
@@ -1559,8 +1794,18 @@ impl BesoOpticsApp {
                         if secondary_button(ui, "btn_zmt", "Select .zmt", true, Vec2::new(84.0, 24.0)) {
                             #[cfg(windows)]
                             if let Some(p) = win_dialogs::pick_zmt_file() {
-                                self.wsp_source_path = Some(p.clone());
-                                self.set_toast(STATUS_OK, format!("Selected {}", p.display()), false);
+                                match cache_vanilla_wsp_if_valid(&p) {
+                                    Some(cached) => {
+                                        self.wsp_source_path = Some(cached);
+                                        self.refresh_diagnostics();
+                                        self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                                    }
+                                    None => self.set_toast(
+                                        STATUS_ERR,
+                                        "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
+                                        false,
+                                    ),
+                                }
                             }
                         }
                     });
@@ -1784,6 +2029,7 @@ impl BesoOpticsApp {
                                 self.wsp_source_path = find_vanilla_wsp(&port.path);
                             }
                             self.runner_dir = port.path.to_string_lossy().into_owned();
+                            self.refresh_diagnostics();
                         }
                     }
                 });
@@ -1794,8 +2040,11 @@ impl BesoOpticsApp {
                 let edit = egui::TextEdit::singleline(&mut self.runner_dir)
                     .desired_width(ui.available_width() - 82.0)
                     .hint_text(r"C:\Users\You\AppData\Local\VODKA");
-                if ui.add(edit).changed() && self.wsp_source_path.is_none() {
-                    self.wsp_source_path = find_vanilla_wsp(Path::new(self.runner_dir.trim()));
+                if ui.add(edit).changed() {
+                    if self.wsp_source_path.is_none() {
+                        self.wsp_source_path = find_vanilla_wsp(Path::new(self.runner_dir.trim()));
+                    }
+                    self.refresh_diagnostics();
                 }
                 if secondary_button(ui, "btn_runner_browse", "Browse", true, Vec2::new(72.0, 24.0)) {
                     #[cfg(windows)]
@@ -1804,6 +2053,7 @@ impl BesoOpticsApp {
                             self.wsp_source_path = find_vanilla_wsp(&dir);
                         }
                         self.runner_dir = dir.to_string_lossy().into_owned();
+                        self.refresh_diagnostics();
                     }
                 }
             });
@@ -1843,12 +2093,34 @@ impl BesoOpticsApp {
 
 impl eframe::App for BesoOpticsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(status) = rx.try_recv() {
+                self.update_status = Some(status);
+                self.update_rx = None;
+            }
+        }
+
+        if self.tab == ActiveTab::Sandbox && !self.settings_open && !ctx.wants_keyboard_input() {
+            let (undo, redo) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let z = ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift;
+                let y = ctrl && (i.key_pressed(egui::Key::Y) || (i.key_pressed(egui::Key::Z) && i.modifiers.shift));
+                (z, y)
+            });
+            if undo {
+                self.sandbox_history.undo(&mut self.sandbox_cfg.canvas);
+            } else if redo {
+                self.sandbox_history.redo(&mut self.sandbox_cfg.canvas);
+            }
+        }
+
         if let Some(rx) = &self.worker_rx {
             if let Ok(done) = rx.try_recv() {
                 self.busy = false;
                 self.worker_rx = None;
                 match done {
                     WorkerDone::Applied { summary, elapsed_ms } => {
+                        self.refresh_diagnostics();
                         self.set_toast(STATUS_OK, format!("{summary} ({elapsed_ms} ms)"), false);
                     }
                     WorkerDone::Exported { path, elapsed_ms } => {
@@ -1879,9 +2151,19 @@ impl eframe::App for BesoOpticsApp {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ext == "zmt" {
-                self.wsp_source_path = Some(first.clone());
-                self.tab = ActiveTab::Holo;
-                self.set_toast(STATUS_OK, format!("Loaded {}", first.display()), false);
+                match cache_vanilla_wsp_if_valid(&first) {
+                    Some(cached) => {
+                        self.wsp_source_path = Some(cached);
+                        self.tab = ActiveTab::Holo;
+                        self.refresh_diagnostics();
+                        self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                    }
+                    None => self.set_toast(
+                        STATUS_ERR,
+                        "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
+                        false,
+                    ),
+                }
             } else if ext == "beso" {
                 match SandboxConfig::load_from_file(&first) {
                     Ok(loaded) => {
@@ -2001,9 +2283,7 @@ fn deploy_holo_files_to_runners(
     encoded_files: &[(&'static str, Vec<u8>)],
     cfg: &HoloConfig,
     runners: &[PathBuf],
-    presets_dir: &Path,
     wsp_src: Option<&Path>,
-    deploy_live: bool,
 ) -> Result<String, String> {
     let patched_wsp = if let Some(src_path) = wsp_src {
         let vanilla_bytes = fs::read(src_path).map_err(|e| format!("Failed reading {}: {e}", src_path.display()))?;
@@ -2019,7 +2299,6 @@ fn deploy_holo_files_to_runners(
         None
     };
 
-    let live_src = presets_dir.join("live").join("CustomOpticsLive.asi");
     for runner in runners {
         let target_tex_dir = runner.join("mods").join("textures").join("custom-optics");
         fs::create_dir_all(&target_tex_dir).map_err(|e| format!("Failed creating texture dir: {e}"))?;
@@ -2034,32 +2313,17 @@ fn deploy_holo_files_to_runners(
             fs::write(target_tex_dir.join(filename), bytes).map_err(|e| format!("Failed writing {filename}: {e}"))?;
         }
 
-        if deploy_live && live_src.is_file() {
-            let menyoo_plugins = runner.join("menyooStuff").join("plugins");
-            if menyoo_plugins.is_dir() {
-                let _ = fs::copy(&live_src, menyoo_plugins.join("CustomOpticsLive.dll"));
-            } else {
-                let plugins_dir = runner.join("plugins");
-                if plugins_dir.is_dir() || runner.join("xinput1_4.dll").is_file() {
-                    let _ = fs::create_dir_all(&plugins_dir);
-                    let _ = fs::copy(&live_src, plugins_dir.join("CustomOpticsLive.asi"));
-                } else if runner.join("scripts").is_dir() {
-                    let _ = fs::copy(&live_src, runner.join("scripts").join("CustomOpticsLive.asi"));
-                }
-            }
-        } else if !deploy_live {
-            for p in [
-                runner.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll"),
-                runner.join("plugins").join("CustomOpticsLive.asi"),
-                runner.join("scripts").join("CustomOpticsLive.asi"),
-            ] {
-                if p.is_file() {
-                    let _ = fs::remove_file(p);
-                }
+        // Clean up any old CustomOpticsLive plugin files left from earlier installs
+        for stale in [
+            runner.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll"),
+            runner.join("plugins").join("CustomOpticsLive.asi"),
+            runner.join("scripts").join("CustomOpticsLive.asi"),
+            runner.join("mods").join("custom-optics-live.ini"),
+        ] {
+            if stale.is_file() {
+                let _ = fs::remove_file(stale);
             }
         }
-
-        let _ = write_live_ini(runner, cfg);
 
         if let Some((vanilla_bytes, patched)) = &patched_wsp {
             let target_wsp_dir = runner.join("mods").join("platform").join("data");
@@ -2190,7 +2454,6 @@ fn load_app_settings() -> AppSettings {
                 match k.trim() {
                     "theme" => s.theme = UiTheme::from_key(v),
                     "default_3d" => s.default_3d = v.trim() != "0",
-                    "install_live_plugin" => s.install_live_plugin = v.trim() != "0",
                     _ => {}
                 }
             }
@@ -2200,12 +2463,7 @@ fn load_app_settings() -> AppSettings {
 }
 
 fn save_app_settings(s: &AppSettings) {
-    let txt = format!(
-        "theme={}\ndefault_3d={}\ninstall_live_plugin={}\n",
-        s.theme.key(),
-        s.default_3d as u8,
-        s.install_live_plugin as u8,
-    );
+    let txt = format!("theme={}\ndefault_3d={}\n", s.theme.key(), s.default_3d as u8);
     let _ = fs::write(settings_file_path(), txt);
 }
 

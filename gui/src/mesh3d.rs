@@ -352,6 +352,34 @@ impl MeshBuilder {
             );
         }
     }
+
+    /// Build a MIL-STD-1913 slotted Picatinny rail + chamfered flat-top AR-15 upper receiver below rifle optics.
+    fn add_picatinny_receiver(&mut self, top_y: f32, z_front: f32, z_rear: f32) {
+        let len = (z_rear - z_front).max(0.2);
+        // Main Picatinny rail spine (parkerized steel, mat 3.0)
+        self.add_rounded_box_z(0.0, top_y - 0.022, 0.24, 0.044, 0.008, z_front, z_rear, 3.0);
+        // 8 machined cross-slot recoil lugs along the top of the rail
+        let lugs = 8usize;
+        let step = len / (lugs as f32);
+        let lug_len = step * 0.56;
+        for i in 0..lugs {
+            let zc = z_front + (i as f32 + 0.5) * step;
+            self.add_rounded_box_z(
+                0.0,
+                top_y + 0.004,
+                0.275,
+                0.022,
+                0.005,
+                zc - lug_len * 0.5,
+                zc + lug_len * 0.5,
+                3.0,
+            );
+        }
+        // Matte anodized flat-top upper receiver body directly under the rail (mat 0.0)
+        self.add_rounded_box_z(0.0, top_y - 0.145, 0.36, 0.21, 0.036, z_front - 0.06, z_rear + 0.04, 0.0);
+        // Rear charging-handle T-latch boss at the back of the upper receiver
+        self.add_rounded_box_z(0.0, top_y - 0.065, 0.22, 0.042, 0.012, z_rear + 0.02, z_rear + 0.085, 3.0);
+    }
 }
 
 fn rounded_rect_profile(cx: f32, cy: f32, w: f32, h: f32, r: f32, corner_segs: usize) -> Vec<([f32; 2], [f32; 2])> {
@@ -431,11 +459,25 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             // Top elevation turret + right windage turret (knurled mat 2.0)
             mb.add_turret_cylinder([0.0, r_out + 0.036, -0.02], 1, 0.088, 0.054, 36, 2.0);
             mb.add_turret_cylinder([r_out + 0.028, 0.0, -0.02], 0, 0.072, 0.044, 32, 2.0);
-            // Lower riser & picatinny rail mount (mat 3.0) + cross-bolts
+            // Lower riser & picatinny rail mount (mat 3.0) + cross-bolts + slotted AR receiver
             mb.add_rounded_box_z(0.0, -(r_out + 0.105), 0.25, 0.22, 0.03, -0.22, 0.22, 3.0);
             mb.add_rounded_box_z(0.0, -(r_out + 0.245), 0.34, 0.09, 0.02, -0.34, 0.34, 3.0);
             mb.add_turret_cylinder([0.0, -(r_out + 0.19), 0.11], 0, 0.024, 0.185, 16, 2.0);
             mb.add_turret_cylinder([0.0, -(r_out + 0.19), -0.11], 0, 0.024, 0.185, 16, 2.0);
+            mb.add_picatinny_receiver(-(r_out + 0.29), -0.54, 0.46);
+
+            // Lower co-witness iron sight ring inside the bottom third (matches GTA VI Stiff Tip)
+            mb.lathe_z(
+                0.0,
+                -(ap_ry * 0.62),
+                &[
+                    (-0.24, 0.078, 3.0),
+                    (-0.24, 0.104, 3.0),
+                    (-0.30, 0.104, 3.0),
+                    (-0.30, 0.078, 3.0),
+                ],
+                32,
+            );
 
             build_circular_lens(ap_rx, ap_ry, z_lens, 56)
         }
@@ -474,10 +516,11 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
                 0.0,
                 0.0,
             );
-            // Lower battery deck + QD throw-lever rail base
+            // Lower battery deck + QD throw-lever rail base + slotted AR receiver
             mb.add_rounded_box_z(0.0, -(ap_ry + 0.135), in_w + 0.12, 0.14, 0.026, -0.30, 0.23, 3.0);
             mb.add_turret_cylinder([0.0, -(ap_ry + 0.095), -0.24], 0, 0.046, 0.29, 24, 0.0);
             mb.add_rounded_box_z(0.0, -(ap_ry + 0.235), 0.34, 0.09, 0.018, -0.34, 0.30, 3.0);
+            mb.add_picatinny_receiver(-(ap_ry + 0.28), -0.54, 0.44);
 
             let _ = is_rect;
             build_rounded_rect_lens(0.0, cy, in_w, in_h, 0.042, z_lens)
@@ -502,9 +545,19 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
                 0.0,
                 1.0,
             );
-            // Open-emitter aluminum deck + pistol slide below
+            // Open-emitter aluminum deck + beveled handgun slide with rear cocking serrations & suppressor irons
             mb.add_rounded_box_z(0.0, -(ap_ry + 0.068), in_w + 0.08, 0.075, 0.02, -0.24, 0.16, 0.0);
-            mb.add_rounded_box_z(0.0, -(ap_ry + 0.208), in_w + 0.17, 0.22, 0.028, -0.38, 0.34, 3.0);
+            let slide_w = in_w + 0.18;
+            let slide_y = -(ap_ry + 0.215);
+            mb.add_rounded_box_z(0.0, slide_y, slide_w, 0.23, 0.032, -0.52, 0.38, 0.0);
+            // 6 machined vertical rear cocking serrations along both slide flanks
+            for i in 0..6 {
+                let zs = 0.13 + (i as f32) * 0.036;
+                mb.add_rounded_box_z(0.0, slide_y + 0.005, slide_w + 0.016, 0.155, 0.004, zs, zs + 0.016, 3.0);
+            }
+            // Suppressor-height rear iron sight ears framing the lower edge of the reflex lens
+            mb.add_rounded_box_z(-0.115, -(ap_ry + 0.018), 0.062, 0.068, 0.008, 0.14, 0.21, 3.0);
+            mb.add_rounded_box_z(0.115, -(ap_ry + 0.018), 0.062, 0.068, 0.008, 0.14, 0.21, 3.0);
             mb.add_turret_cylinder([(in_w * 0.5) + 0.04, -(ap_ry + 0.055), 0.02], 0, 0.022, 0.012, 16, 2.0);
 
             build_rounded_rect_lens(0.0, cy, in_w, in_h, 0.058, z_lens)
@@ -524,12 +577,13 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
             mb.lathe_z(0.0, 0.0, &prof, 52);
             mb.lathe_z(0.0, 0.0, &[(-0.285, -r_in, 1.0), (0.26, -r_in, 1.0)], 52);
 
-            // 45-degree upper-right rotary rheostat knob + micro caps
+            // 45-degree upper-right rotary rheostat knob + micro caps + slotted AR receiver
             let d45 = (r_out + 0.022) * 0.7071;
             mb.add_turret_cylinder([d45, d45, 0.02], 1, 0.058, 0.032, 28, 2.0);
             mb.add_turret_cylinder([0.0, r_out + 0.016, -0.04], 1, 0.046, 0.022, 24, 2.0);
             mb.add_rounded_box_z(0.0, -(r_out + 0.115), 0.22, 0.22, 0.026, -0.18, 0.18, 3.0);
             mb.add_rounded_box_z(0.0, -(r_out + 0.24), 0.32, 0.08, 0.018, -0.30, 0.30, 3.0);
+            mb.add_picatinny_receiver(-(r_out + 0.28), -0.50, 0.44);
 
             build_circular_lens(ap_rx, ap_ry, z_lens, 52)
         }
@@ -590,6 +644,7 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
                 mb.add_rounded_box_z(0.0, -(r_tube_out + 0.11), 0.28, 0.18, 0.024, rz - 0.045, rz + 0.045, 3.0);
             }
             mb.add_rounded_box_z(0.0, -(r_tube_out + 0.22), 0.34, 0.08, 0.018, -0.52, 0.22, 3.0);
+            mb.add_picatinny_receiver(-(r_tube_out + 0.26), -0.72, 0.42);
 
             build_circular_lens(ap_rx, ap_ry, z_lens, 64)
         }
@@ -621,10 +676,11 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
 
             // Throw-lever fin protruding at upper-left (135 deg) on ocular zoom ring
             mb.add_turret_cylinder([-r_out * 0.78, r_out * 0.78, 0.26], 1, 0.026, 0.065, 16, 2.0);
-            // Low-profile capped LPVO turrets + cantilever mount
+            // Low-profile capped LPVO turrets + cantilever mount + slotted AR receiver
             mb.add_turret_cylinder([0.0, r_front_out + 0.045, -0.20], 1, 0.082, 0.048, 32, 2.0);
             mb.add_turret_cylinder([r_front_out + 0.042, 0.0, -0.20], 0, 0.076, 0.044, 28, 2.0);
             mb.add_rounded_box_z(0.0, -(r_front_out + 0.13), 0.28, 0.20, 0.026, -0.44, 0.06, 3.0);
+            mb.add_picatinny_receiver(-(r_front_out + 0.23), -0.68, 0.38);
 
             build_circular_lens(ap_rx, ap_ry, z_lens, 60)
         }
@@ -663,10 +719,11 @@ pub fn generate_optic_3d(kind: Optic3dKind) -> OpticMeshPair {
 
             // Translucent glowing crimson/amber fiber-optic light collector tube along top ridge (mat 4.0)
             mb.add_rounded_box_z(0.0, r_oc_out + 0.022, 0.048, 0.042, 0.018, -0.56, 0.20, 4.0);
-            // Protective turret bosses + rail base
+            // Protective turret bosses + rail base + slotted AR receiver
             mb.add_turret_cylinder([0.0, r_waist_out + 0.06, -0.10], 1, 0.068, 0.045, 24, 2.0);
             mb.add_turret_cylinder([r_waist_out + 0.055, 0.0, -0.10], 0, 0.064, 0.042, 24, 2.0);
             mb.add_rounded_box_z(0.0, -(r_oc_out + 0.08), 0.30, 0.16, 0.024, -0.46, 0.16, 3.0);
+            mb.add_picatinny_receiver(-(r_oc_out + 0.16), -0.64, 0.36);
 
             build_circular_lens(ap_rx, ap_ry, z_lens, 60)
         }

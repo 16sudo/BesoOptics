@@ -1,4 +1,4 @@
-# BesoOptics v2.2.0
+# BesoOptics v2.3.0
 
 Custom 3D scopes, holos, and red dots for GTA VI (1.0.2.1).
 
@@ -27,22 +27,18 @@ The archive is self-contained. Keep `BesoOptics.exe` next to the `presets` folde
 
 Double-click `Install-BesoOptics.cmd` for a prompt-based install using the bundled presets. Files go to `<runner>\mods\textures\custom-optics`.
 
-## BesoOptics Live
+## Themes
 
-The app installs the `CustomOpticsLive` plugin automatically unless you turn it off in Settings.
-
-- `F9`: next reticle color (8 presets)
-- `F11`: size inside the sight
-- `Shift+F11`: glow brightness
-- Menyoo DX12: open **Plugins > BesoOptics Live** for color, scale (0.50x to 3.00x), and glow sliders.
-- Themes: click the gear icon in the top-right of the app to switch between Vice Sunset, Midnight Blue, Miami Teal, and Graphite.
+Click the gear icon in the top-right of the app to switch between Vice Sunset, Midnight Blue, Miami Teal, and Graphite.
 
 ## Uninstall
 
-Click **Restore Vanilla** in the bottom bar of `BesoOptics.exe`. It removes custom `.dgtex` files, `.zmt` overrides, and the live plugin. Or run `Install-BesoOptics.cmd` and choose **U**.
+Click **Restore Vanilla** in the bottom bar of `BesoOptics.exe`. It removes all custom `.dgtex` files and `.zmt` overrides. Or run `Install-BesoOptics.cmd` and choose **U**.
 
 ## Troubleshooting
 
+Click the gear icon in the top-right of `BesoOptics.exe` to open the built-in **Troubleshooting & Health Check** panel. It checks your runner folder, `xinput1_4.dll`, `vise-textures.asi`, `vise-vfs.asi`, and `.zmt` cache automatically with 1-click fixes and a **Copy Report** button.
+
 - **Reticle didn't change in-game**: make sure `vise-textures.asi` is in `<runner>\plugins` and that `xinput1_4.dll` is enabled (not `.off`). Restart the game after applying `.dgtex` files.
-- **Shape changed but color or size is still vanilla**: make sure `vise-vfs.asi` is installed and select your vanilla `weapon_surface_presets.zmt` once in the app.
-- **Custom PNG is clipped at the edges**: turn on **Center Alignment & Clip Guide** and keep the drawing inside the faint circle (the 128x128 UV boundary). Use **In-Game Optical Scale** (1.5x to 2.5x) to enlarge it inside the lens.
+- **Shape changed but color or size is still vanilla**: make sure `vise-vfs.asi` is installed and select your vanilla `weapon_surface_presets.zmt` once in the app (it caches globally in `%LOCALAPPDATA%\BesoOptics`).
+- **Custom PNG is clipped at the edges**: turn on **Guides** and keep the drawing inside the center box. Use **Size Inside Sight** (1.5x to 2.5x) to enlarge it inside the lens.

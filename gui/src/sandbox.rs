@@ -73,6 +73,71 @@ pub enum DrawSymmetry {
     Freehand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadTool {
+    Brush,
+    Line,
+    Ring,
+    Eraser,
+}
+
+const MAX_UNDO_STEPS: usize = 24;
+
+#[derive(Default)]
+pub struct CanvasHistory {
+    undo_stack: Vec<Vec<u8>>,
+    redo_stack: Vec<Vec<u8>>,
+}
+
+impl CanvasHistory {
+    pub fn push(&mut self, snapshot: &[u8]) {
+        if self.undo_stack.last().map(|s| s.as_slice()) == Some(snapshot) {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot.to_vec());
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self, canvas: &mut Vec<u8>) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(canvas.clone());
+            *canvas = prev;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self, canvas: &mut Vec<u8>) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(canvas.clone());
+            *canvas = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PadInteractState {
+    pub last_drag: Option<[f32; 2]>,
+    pub shape_anchor: Option<[f32; 2]>,
+    pub shape_cur: Option<[f32; 2]>,
+    pub stroke_pushed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SandboxConfig {
     pub color: [u8; 3],
@@ -109,7 +174,7 @@ pub struct SandboxConfig {
     // Layer 5: Freehand Symmetrical Draw Grid (64x64)
     pub canvas: Vec<u8>,
     pub symmetry: DrawSymmetry,
-    pub eraser: bool,
+    pub tool: PadTool,
     pub brush_radius: f32,
 }
 
@@ -151,7 +216,7 @@ impl SandboxConfig {
 
             canvas: vec![0u8; CANVAS_DIM * CANVAS_DIM],
             symmetry: DrawSymmetry::FourWay,
-            eraser: false,
+            tool: PadTool::Brush,
             brush_radius: 1.5,
         };
 
@@ -278,6 +343,175 @@ impl SandboxConfig {
                 }
             }
         }
+    }
+
+    /// Stamp a ring/circle centered at `center` with radius `ring_r` (in `0..CANVAS_DIM` grid units) using symmetry.
+    pub fn paint_canvas_ring(&mut self, center: [f32; 2], ring_r: f32, erase: bool) {
+        if self.canvas.len() != CANVAS_DIM * CANVAS_DIM {
+            self.canvas.resize(CANVAS_DIM * CANVAS_DIM, 0);
+        }
+        let c = (CANVAS_DIM as f32 - 1.0) * 0.5;
+        let hw = (self.brush_radius * 0.65).clamp(0.5, 4.0);
+        let d0 = [center[0] - c, center[1] - c];
+
+        let mut centers: Vec<[f32; 2]> = Vec::with_capacity(8);
+        match self.symmetry {
+            DrawSymmetry::Freehand => centers.push([c + d0[0], c + d0[1]]),
+            DrawSymmetry::Horizontal => {
+                for sx in [-1.0_f32, 1.0] {
+                    centers.push([c + d0[0] * sx, c + d0[1]]);
+                }
+            }
+            DrawSymmetry::FourWay => {
+                for sx in [-1.0_f32, 1.0] {
+                    for sy in [-1.0_f32, 1.0] {
+                        centers.push([c + d0[0] * sx, c + d0[1] * sy]);
+                    }
+                }
+            }
+            DrawSymmetry::EightWay => {
+                for sx in [-1.0_f32, 1.0] {
+                    for sy in [-1.0_f32, 1.0] {
+                        centers.push([c + d0[0] * sx, c + d0[1] * sy]);
+                        centers.push([c + d0[1] * sx, c + d0[0] * sy]);
+                    }
+                }
+            }
+        }
+
+        for ctr in centers {
+            let outer = ring_r + hw + 1.5;
+            let min_x = (ctr[0] - outer).floor().max(0.0) as usize;
+            let max_x = (ctr[0] + outer).ceil().min((CANVAS_DIM - 1) as f32) as usize;
+            let min_y = (ctr[1] - outer).floor().max(0.0) as usize;
+            let max_y = (ctr[1] + outer).ceil().min((CANVAS_DIM - 1) as f32) as usize;
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let dist = (x as f32 - ctr[0]).hypot(y as f32 - ctr[1]);
+                    let d = (dist - ring_r).abs();
+                    let cov = ((hw + 0.55 - d) / 1.1).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let idx = y * CANVAS_DIM + x;
+                        let cur = self.canvas[idx] as f32 / 255.0;
+                        let next = if erase { (cur * (1.0 - cov)).clamp(0.0, 1.0) } else { cur.max(cov) };
+                        self.canvas[idx] = (next * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encode all parametric Sandbox layers into a short copy-pasteable share code (`BESO1-...`).
+    pub fn encode_share_code(&self) -> String {
+        let q = |v: f32, lo: f32, hi: f32| -> u8 {
+            (((v.clamp(lo, hi) - lo) / (hi - lo)) * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        let mut flags = 0u8;
+        if self.dark_outline { flags |= 1 << 0; }
+        if self.dot_enabled { flags |= 1 << 1; }
+        if self.dot_hollow { flags |= 1 << 2; }
+        if self.arm_taper { flags |= 1 << 3; }
+        if self.chevron_enabled { flags |= 1 << 4; }
+        let arms_id = match self.arms_mode {
+            ArmsMode::Off => 0u8,
+            ArmsMode::Cross4 => 1,
+            ArmsMode::TPost => 2,
+            ArmsMode::DiagonalX => 3,
+        };
+        let ring_id = match self.ring_mode {
+            RingMode::Off => 0u8,
+            RingMode::FullCircle => 1,
+            RingMode::QuadArcs => 2,
+            RingMode::CornerBox => 3,
+        };
+        let modes = (arms_id & 0x0F) | ((ring_id & 0x0F) << 4);
+        let raw: [u8; 19] = [
+            1, // format version
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            flags,
+            modes,
+            q(self.brightness, 0.40, 2.00),
+            q(self.optic_scale, 0.50, 2.50),
+            q(self.dot_radius, 1.0, 16.0),
+            q(self.dot_thickness, 0.8, 4.5),
+            q(self.arm_length, 4.0, 46.0),
+            q(self.arm_gap, 0.0, 28.0),
+            q(self.arm_thickness, 0.7, 5.0),
+            q(self.ring_radius, 10.0, 48.0),
+            q(self.ring_thickness, 0.7, 4.5),
+            q(self.ring_gap_deg, 10.0, 54.0),
+            q(self.chevron_size, 5.0, 24.0),
+            q(self.chevron_thickness, 0.8, 4.5),
+            (self.bdc_dots.min(5) << 5) | (q(self.bdc_spacing, 5.0, 14.0) >> 3),
+        ];
+        // Append 1-byte XOR/add checksum so truncated or garbled codes fail closed
+        let mut csum = 0xA5u8;
+        for &b in &raw {
+            csum = csum.wrapping_add(b).rotate_left(1);
+        }
+        let mut buf = [0u8; 20];
+        buf[..19].copy_from_slice(&raw);
+        buf[19] = csum;
+        format!("BESO1-{}", b64url_encode(&buf))
+    }
+
+    /// Decode a `BESO1-...` shareable crosshair code back into a `SandboxConfig`.
+    pub fn decode_share_code(code: &str) -> Result<Self, String> {
+        let trimmed = code.trim();
+        let body = trimmed
+            .strip_prefix("BESO1-")
+            .or_else(|| trimmed.strip_prefix("beso1-"))
+            .ok_or_else(|| "Code must start with BESO1-".to_owned())?;
+        let bytes = b64url_decode(body).ok_or_else(|| "Invalid crosshair code characters".to_owned())?;
+        if bytes.len() != 20 || bytes[0] != 1 {
+            return Err("Invalid or unsupported crosshair code length/version".into());
+        }
+        let mut csum = 0xA5u8;
+        for &b in &bytes[..19] {
+            csum = csum.wrapping_add(b).rotate_left(1);
+        }
+        if csum != bytes[19] {
+            return Err("Crosshair code checksum mismatch (incomplete or edited code)".into());
+        }
+        let uq = |b: u8, lo: f32, hi: f32| -> f32 { lo + (b as f32 / 255.0) * (hi - lo) };
+        let flags = bytes[4];
+        let modes = bytes[5];
+        let mut cfg = Self::default();
+        cfg.color = [bytes[1], bytes[2], bytes[3]];
+        cfg.dark_outline = (flags & (1 << 0)) != 0;
+        cfg.dot_enabled = (flags & (1 << 1)) != 0;
+        cfg.dot_hollow = (flags & (1 << 2)) != 0;
+        cfg.arm_taper = (flags & (1 << 3)) != 0;
+        cfg.chevron_enabled = (flags & (1 << 4)) != 0;
+        cfg.arms_mode = match modes & 0x0F {
+            0 => ArmsMode::Off,
+            2 => ArmsMode::TPost,
+            3 => ArmsMode::DiagonalX,
+            _ => ArmsMode::Cross4,
+        };
+        cfg.ring_mode = match (modes >> 4) & 0x0F {
+            1 => RingMode::FullCircle,
+            2 => RingMode::QuadArcs,
+            3 => RingMode::CornerBox,
+            _ => RingMode::Off,
+        };
+        cfg.brightness = uq(bytes[6], 0.40, 2.00);
+        cfg.optic_scale = uq(bytes[7], 0.50, 2.50);
+        cfg.dot_radius = uq(bytes[8], 1.0, 16.0);
+        cfg.dot_thickness = uq(bytes[9], 0.8, 4.5);
+        cfg.arm_length = uq(bytes[10], 4.0, 46.0);
+        cfg.arm_gap = uq(bytes[11], 0.0, 28.0);
+        cfg.arm_thickness = uq(bytes[12], 0.7, 5.0);
+        cfg.ring_radius = uq(bytes[13], 10.0, 48.0);
+        cfg.ring_thickness = uq(bytes[14], 0.7, 4.5);
+        cfg.ring_gap_deg = uq(bytes[15], 10.0, 54.0);
+        cfg.chevron_size = uq(bytes[16], 5.0, 24.0);
+        cfg.chevron_thickness = uq(bytes[17], 0.8, 4.5);
+        cfg.bdc_dots = (bytes[18] >> 5).min(5);
+        cfg.bdc_spacing = uq((bytes[18] & 0x1F) << 3, 5.0, 14.0);
+        Ok(cfg)
     }
 
     /// Save shareable `.beso` preset file.
@@ -668,11 +902,13 @@ pub fn render_sandbox_scope_rgba(cfg: &SandboxConfig, out_size: u32, include_br_
     out
 }
 
-/// Interactive symmetry drawing pad widget for the Crosshair Sandbox inspector.
+/// Interactive symmetry drawing pad widget with Brush, Straight Line (Shift snaps 45°), Ring Stamp,
+/// Eraser, and 24-step Undo/Redo history.
 pub fn draw_symmetry_canvas_widget(
     ui: &mut egui::Ui,
     cfg: &mut SandboxConfig,
-    last_drag_grid: &mut Option<[f32; 2]>,
+    history: &mut CanvasHistory,
+    pad: &mut PadInteractState,
 ) -> bool {
     let tp = pal();
     let pad_side = ui.available_width().min(228.0);
@@ -684,7 +920,6 @@ pub fn draw_symmetry_canvas_widget(
 
         p.rect_filled(rect, CornerRadius::same(10), tp.bg_app);
 
-        // Subtle 8x8 alignment grid + symmetry mirror axes
         let cell_px = rect.width() / CANVAS_DIM as f32;
         let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
         for g in (8..CANVAS_DIM).step_by(8) {
@@ -718,7 +953,6 @@ pub fn draw_symmetry_canvas_widget(
             p.line_segment([rect.right_top(), rect.left_bottom()], Stroke::new(1.0_f32, axis_col));
         }
 
-        // Paint active canvas ink cells
         let [cr, cg, cb] = cfg.color;
         for y in 0..CANVAS_DIM {
             for x in 0..CANVAS_DIM {
@@ -733,31 +967,84 @@ pub fn draw_symmetry_canvas_widget(
             }
         }
 
-        // Handle left-click paint & right-click erase
+        let to_grid = |pos: Pos2| -> [f32; 2] {
+            [
+                ((pos.x - rect.left()) / rect.width() * (CANVAS_DIM - 1) as f32).clamp(0.0, (CANVAS_DIM - 1) as f32),
+                ((pos.y - rect.top()) / rect.height() * (CANVAS_DIM - 1) as f32).clamp(0.0, (CANVAS_DIM - 1) as f32),
+            ]
+        };
+        let to_screen = |g: [f32; 2]| -> Pos2 {
+            Pos2::new(
+                rect.left() + (g[0] + 0.5) * cell_px,
+                rect.top() + (g[1] + 0.5) * cell_px,
+            )
+        };
+
         let primary_down = ui.input(|i| i.pointer.primary_down());
         let secondary_down = ui.input(|i| i.pointer.secondary_down());
-        if (resp.dragged() || resp.clicked() || (resp.hovered() && (primary_down || secondary_down)))
-            && (primary_down || secondary_down)
-        {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if rect.contains(pos) {
-                    let gx = ((pos.x - rect.left()) / rect.width() * (CANVAS_DIM - 1) as f32)
-                        .clamp(0.0, (CANVAS_DIM - 1) as f32);
-                    let gy = ((pos.y - rect.top()) / rect.height() * (CANVAS_DIM - 1) as f32)
-                        .clamp(0.0, (CANVAS_DIM - 1) as f32);
-                    let cur = [gx, gy];
-                    let prev = last_drag_grid.unwrap_or(cur);
-                    let erase = cfg.eraser || secondary_down;
-                    cfg.paint_canvas_segment(prev, cur, erase);
-                    *last_drag_grid = Some(cur);
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        let active_tool = if secondary_down { PadTool::Eraser } else { cfg.tool };
+
+        match active_tool {
+            PadTool::Brush | PadTool::Eraser => {
+                pad.shape_anchor = None;
+                pad.shape_cur = None;
+                if (resp.dragged() || resp.clicked() || (resp.hovered() && (primary_down || secondary_down)))
+                    && (primary_down || secondary_down)
+                {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        if rect.contains(pos) {
+                            if !pad.stroke_pushed {
+                                history.push(&cfg.canvas);
+                                pad.stroke_pushed = true;
+                            }
+                            let cur = to_grid(pos);
+                            let prev = pad.last_drag.unwrap_or(cur);
+                            cfg.paint_canvas_segment(prev, cur, active_tool == PadTool::Eraser);
+                            pad.last_drag = Some(cur);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    pad.last_drag = None;
+                    pad.stroke_pushed = false;
+                }
+            }
+            PadTool::Line | PadTool::Ring => {
+                pad.last_drag = None;
+                pad.stroke_pushed = false;
+                if primary_down && (resp.dragged() || resp.is_pointer_button_down_on()) {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        let mut cur = to_grid(pos);
+                        let anchor = *pad.shape_anchor.get_or_insert(cur);
+                        if active_tool == PadTool::Line && shift_held {
+                            cur = snap_line_angle_45(anchor, cur);
+                        }
+                        pad.shape_cur = Some(cur);
+
+                        // Live translucent preview overlay while dragging Line or Ring
+                        let prev_col = Color32::from_rgba_unmultiplied(cr, cg, cb, 210);
+                        let prev_st = Stroke::new((cfg.brush_radius * cell_px).max(1.5), prev_col);
+                        if active_tool == PadTool::Line {
+                            p.line_segment([to_screen(anchor), to_screen(cur)], prev_st);
+                        } else {
+                            let r_px = ((cur[0] - anchor[0]).hypot(cur[1] - anchor[1]) * cell_px).max(2.0);
+                            p.circle_stroke(to_screen(anchor), r_px, prev_st);
+                        }
+                    }
+                } else if let (Some(a), Some(b)) = (pad.shape_anchor.take(), pad.shape_cur.take()) {
+                    history.push(&cfg.canvas);
+                    if active_tool == PadTool::Line {
+                        cfg.paint_canvas_segment(a, b, false);
+                    } else {
+                        let rad = (b[0] - a[0]).hypot(b[1] - a[1]).max(1.0);
+                        cfg.paint_canvas_ring(a, rad, false);
+                    }
                     changed = true;
                 }
             }
-        } else {
-            *last_drag_grid = None;
         }
 
-        // Brush cursor preview
         if let Some(hpos) = resp.hover_pos() {
             let br_px = (cfg.brush_radius * cell_px).max(2.0);
             p.circle_stroke(
@@ -777,6 +1064,75 @@ pub fn draw_symmetry_canvas_widget(
     });
 
     changed
+}
+
+fn snap_line_angle_45(anchor: [f32; 2], cur: [f32; 2]) -> [f32; 2] {
+    let dx = cur[0] - anchor[0];
+    let dy = cur[1] - anchor[1];
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return cur;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let ang = (dy.atan2(dx) / step).round() * step;
+    [
+        (anchor[0] + len * ang.cos()).clamp(0.0, (CANVAS_DIM - 1) as f32),
+        (anchor[1] + len * ang.sin()).clamp(0.0, (CANVAS_DIM - 1) as f32),
+    ]
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64URL[((n >> 18) & 63) as usize] as char);
+        out.push(B64URL[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64URL[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(B64URL[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let v2 = if chunk.len() > 2 { val(chunk[2])? } else { 0 };
+        let v3 = if chunk.len() > 3 { val(chunk[3])? } else { 0 };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if chunk.len() > 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -812,5 +1168,35 @@ mod tests {
         assert_eq!(loaded.arms_mode, cfg.arms_mode);
         assert_eq!(loaded.bdc_dots, cfg.bdc_dots);
         assert_eq!(loaded.canvas, cfg.canvas);
+    }
+
+    #[test]
+    fn share_code_roundtrip_and_invalid_rejected() {
+        let cfg = SandboxConfig::from_template(SandboxTemplate::HoloCircleDot);
+        let code = cfg.encode_share_code();
+        assert!(code.starts_with("BESO1-"));
+        let decoded = SandboxConfig::decode_share_code(&code).unwrap();
+        assert_eq!(decoded.color, cfg.color);
+        assert_eq!(decoded.arms_mode, cfg.arms_mode);
+        assert_eq!(decoded.ring_mode, cfg.ring_mode);
+        assert!((decoded.ring_radius - cfg.ring_radius).abs() < 0.25);
+
+        assert!(SandboxConfig::decode_share_code("NOPE-1234").is_err());
+        let mut bad = code.clone();
+        bad.pop();
+        assert!(SandboxConfig::decode_share_code(&bad).is_err());
+    }
+
+    #[test]
+    fn canvas_undo_redo_and_line_ring_tools() {
+        let mut cfg = SandboxConfig::from_template(SandboxTemplate::BlankDraw);
+        let mut hist = CanvasHistory::default();
+        hist.push(&cfg.canvas);
+        cfg.paint_canvas_ring([32.0, 32.0], 14.0, false);
+        assert!(cfg.has_canvas_ink());
+        assert!(hist.undo(&mut cfg.canvas));
+        assert!(!cfg.has_canvas_ink());
+        assert!(hist.redo(&mut cfg.canvas));
+        assert!(cfg.has_canvas_ink());
     }
 }

@@ -396,7 +396,8 @@ pub fn secondary_button(ui: &mut egui::Ui, id_salt: &str, label: &str, enabled: 
 }
 
 /// Clean vector gear icon button for the top header Settings toggle (no emoji).
-pub fn icon_gear_button(ui: &mut egui::Ui, id_salt: &str, active: bool) -> bool {
+/// Shows a subtle amber notification dot in the top-right corner when `alert_dot` is true.
+pub fn icon_gear_button(ui: &mut egui::Ui, id_salt: &str, active: bool, alert_dot: bool) -> bool {
     let tp = pal();
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let hov = ui
@@ -431,7 +432,15 @@ pub fn icon_gear_button(ui: &mut egui::Ui, id_salt: &str, active: bool) -> bool 
             tooth_st,
         );
     }
-    resp.on_hover_text("Theme & Settings").clicked()
+    if alert_dot && !active {
+        p.circle_filled(Pos2::new(rect.right() - 5.5, rect.top() + 5.5), 3.2, crate::theme::STATUS_WARN);
+    }
+    resp.on_hover_text(if alert_dot {
+        "Settings & Troubleshooting (issues detected)"
+    } else {
+        "Theme, Updates & Troubleshooting"
+    })
+    .clicked()
 }
 
 /// Subtle borderless ghost/text button (for `Restore Vanilla` on far-left footer).

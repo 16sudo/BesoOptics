@@ -108,6 +108,7 @@ pub struct ViewportToggles {
     pub show_guides: bool,
     pub show_target: bool,
     pub show_bc4: bool,
+    pub sway_enabled: bool,
 }
 
 pub struct ViewportCache {
@@ -118,6 +119,14 @@ pub struct ViewportCache {
     anim_pitch_deg: f32,
     target_zoom: f32,
     anim_zoom: f32,
+    recoil_pitch_deg: f32,
+    recoil_yaw_deg: f32,
+    recoil_vel_p: f32,
+    recoil_vel_y: f32,
+    recoil_zoom_kick: f32,
+    muzzle_flash: f32,
+    sway_time: f32,
+    shot_counter: u32,
 }
 
 impl Default for ViewportCache {
@@ -130,6 +139,14 @@ impl Default for ViewportCache {
             anim_pitch_deg: 0.0,
             target_zoom: 1.0,
             anim_zoom: 1.0,
+            recoil_pitch_deg: 0.0,
+            recoil_yaw_deg: 0.0,
+            recoil_vel_p: 0.0,
+            recoil_vel_y: 0.0,
+            recoil_zoom_kick: 0.0,
+            muzzle_flash: 0.0,
+            sway_time: 0.0,
+            shot_counter: 0,
         }
     }
 }
@@ -141,11 +158,20 @@ impl ViewportCache {
         self.target_zoom = 1.0;
     }
 
+    pub fn trigger_test_shot(&mut self) {
+        self.shot_counter = self.shot_counter.wrapping_add(1);
+        let dir = if self.shot_counter % 2 == 0 { 1.0 } else { -1.0 };
+        self.recoil_vel_p += 82.0;
+        self.recoil_vel_y += dir * 24.0;
+        self.recoil_zoom_kick = -0.06;
+        self.muzzle_flash = 1.0;
+    }
+
     fn is_off_ads(&self) -> bool {
         self.anim_yaw_deg.abs() > 0.4 || self.anim_pitch_deg.abs() > 0.4 || (self.anim_zoom - 1.0).abs() > 0.03
     }
 
-    fn step_camera_spring(&mut self, ctx: &egui::Context, mode_3d: bool) {
+    fn step_camera_spring(&mut self, ctx: &egui::Context, mode_3d: bool, sway_enabled: bool) {
         let goal_yaw = if mode_3d { self.target_yaw_deg } else { 0.0 };
         let goal_pitch = if mode_3d { self.target_pitch_deg } else { 0.0 };
         let goal_zoom = self.target_zoom;
@@ -156,10 +182,35 @@ impl ViewportCache {
         self.anim_pitch_deg += (goal_pitch - self.anim_pitch_deg) * k;
         self.anim_zoom += (goal_zoom - self.anim_zoom) * k;
 
+        if sway_enabled {
+            self.sway_time += dt;
+        }
+
+        // Damped spring integration for recoil kick & 110ms muzzle flash decay
+        let stiff = 165.0;
+        let damp = 18.0;
+        let acc_p = -stiff * self.recoil_pitch_deg - damp * self.recoil_vel_p;
+        let acc_y = -stiff * self.recoil_yaw_deg - damp * self.recoil_vel_y;
+        self.recoil_vel_p += acc_p * dt;
+        self.recoil_vel_y += acc_y * dt;
+        self.recoil_pitch_deg = (self.recoil_pitch_deg + self.recoil_vel_p * dt).clamp(-4.0, 9.5);
+        self.recoil_yaw_deg = (self.recoil_yaw_deg + self.recoil_vel_y * dt).clamp(-4.0, 4.0);
+
+        self.recoil_zoom_kick *= (-14.0 * dt).exp();
+        self.muzzle_flash *= (-22.0 * dt).exp();
+        if self.muzzle_flash < 0.004 {
+            self.muzzle_flash = 0.0;
+        }
+
+        let recoil_active = self.recoil_pitch_deg.abs() > 0.02
+            || self.recoil_vel_p.abs() > 0.05
+            || self.recoil_yaw_deg.abs() > 0.02
+            || self.muzzle_flash > 0.004;
+
         let settling = (goal_yaw - self.anim_yaw_deg).abs() > 0.02
             || (goal_pitch - self.anim_pitch_deg).abs() > 0.02
             || (goal_zoom - self.anim_zoom).abs() > 0.002;
-        if settling {
+        if settling || sway_enabled || recoil_active {
             ctx.request_repaint();
         }
     }
@@ -272,10 +323,18 @@ fn draw_optic_stage_common(
         Pos2::new(rect.right() - 8.0, rect.top() + 32.0),
     );
     let hud_reset_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.top() + 10.0), Vec2::new(170.0, 22.0));
+    let action_bar_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - 104.0 - 8.0, rect.bottom() - 32.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 8.0),
+    );
 
     let pointer_in_overlay = resp
         .interact_pointer_pos()
-        .map(|pos| pill_bar_rect.contains(pos) || (cache.is_off_ads() && hud_reset_rect.contains(pos)))
+        .map(|pos| {
+            pill_bar_rect.contains(pos)
+                || action_bar_rect.contains(pos)
+                || (cache.is_off_ads() && hud_reset_rect.contains(pos))
+        })
         .unwrap_or(false);
 
     if !pointer_in_overlay {
@@ -314,15 +373,25 @@ fn draw_optic_stage_common(
         }
     }
 
-    cache.step_camera_spring(ui.ctx(), toggles.mode_3d);
+    cache.step_camera_spring(ui.ctx(), toggles.mode_3d, toggles.sway_enabled);
+
+    let (sway_yaw, sway_pitch) = if toggles.sway_enabled {
+        let t = cache.sway_time;
+        ((t * 1.15).sin() * 1.8, (t * 2.30).sin() * 1.1)
+    } else {
+        (0.0, 0.0)
+    };
+    let eff_yaw = cache.anim_yaw_deg + sway_yaw + cache.recoil_yaw_deg;
+    let eff_pitch = cache.anim_pitch_deg + sway_pitch + cache.recoil_pitch_deg;
+    let eff_zoom = (cache.anim_zoom + cache.recoil_zoom_kick).clamp(0.60, 2.55);
 
     let ppp = ui.ctx().pixels_per_point();
     let params = GlSceneParams {
         kind,
         backdrop,
-        yaw_rad: cache.anim_yaw_deg.to_radians(),
-        pitch_rad: cache.anim_pitch_deg.to_radians(),
-        cam_zoom: cache.anim_zoom,
+        yaw_rad: eff_yaw.to_radians(),
+        pitch_rad: eff_pitch.to_radians(),
+        cam_zoom: eff_zoom,
         reticle_lens_frac: ret_lens_frac,
         reticle_tex_id: reticle_tex.map(|t| t.id()),
         is_holo_emissive: is_holo,
@@ -331,6 +400,7 @@ fn draw_optic_stage_common(
         show_target: toggles.show_target,
         target_scale,
         corner_radius_px: 14.0 * ppp,
+        muzzle_flash: cache.muzzle_flash,
     };
 
     let p = ui.painter_at(rect);
@@ -378,6 +448,69 @@ fn draw_optic_stage_common(
 
     // Top-right semi-transparent utility pill bar: `3D/2D | Guides | Target | BC4`
     draw_utility_pills(ui, &p, pill_bar_rect, toggles, include_bc4);
+
+    // Bottom-right compact simulation pill: `Sway | Fire`
+    if draw_action_pills(ui, &p, action_bar_rect, &mut toggles.sway_enabled) {
+        cache.trigger_test_shot();
+    }
+}
+
+/// Bottom-right compact simulation pill (`Sway` ADS breathing toggle + `Fire` recoil test shot).
+fn draw_action_pills(ui: &mut egui::Ui, p: &egui::Painter, bar_rect: Rect, sway: &mut bool) -> bool {
+    let tp = pal();
+    p.rect_filled(
+        bar_rect,
+        CornerRadius::same(8),
+        Color32::from_rgba_unmultiplied(tp.bg_app.r(), tp.bg_app.g(), tp.bg_app.b(), 204),
+    );
+    p.rect_stroke(bar_rect, CornerRadius::same(8), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
+
+    let inner = bar_rect.shrink(2.0);
+    let seg_w = inner.width() * 0.5;
+
+    // Left slot: Sway toggle
+    let r_sway = Rect::from_min_size(inner.min, Vec2::new(seg_w, inner.height()));
+    let resp_sway = ui
+        .interact(r_sway, Id::new("vp_act_sway"), Sense::click())
+        .on_hover_text("Simulate subtle ADS breathing sway");
+    if resp_sway.clicked() {
+        *sway = !*sway;
+    }
+    let t_sway = ui.ctx().animate_bool_with_time(Id::new("vp_act_sway_a"), *sway, ANIM_SECS);
+    if t_sway > 0.01 {
+        p.rect_filled(
+            r_sway.shrink(0.5),
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(tp.accent.r(), tp.accent.g(), tp.accent.b(), (t_sway * 225.0) as u8),
+        );
+    } else if resp_sway.hovered() {
+        p.rect_filled(r_sway.shrink(0.5), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+    }
+    let sway_col = lerp_color(tp.text_secondary, Color32::WHITE, t_sway.max(if resp_sway.hovered() { 0.5 } else { 0.0 }));
+    p.text(r_sway.center(), egui::Align2::CENTER_CENTER, "Sway", FontId::proportional(10.5), sway_col);
+
+    // Right slot: Fire recoil test button
+    let r_fire = Rect::from_min_size(Pos2::new(inner.left() + seg_w, inner.top()), Vec2::new(seg_w, inner.height()));
+    let resp_fire = ui
+        .interact(r_fire, Id::new("vp_act_fire"), Sense::click())
+        .on_hover_text("Simulate recoil kick & muzzle flash");
+    if resp_fire.is_pointer_button_down_on() {
+        p.rect_filled(
+            r_fire.shrink(0.5),
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(tp.accent.r(), tp.accent.g(), tp.accent.b(), 235),
+        );
+    } else if resp_fire.hovered() {
+        p.rect_filled(r_fire.shrink(0.5), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+    }
+    let fire_col = if resp_fire.hovered() || resp_fire.is_pointer_button_down_on() {
+        Color32::WHITE
+    } else {
+        tp.text_secondary
+    };
+    p.text(r_fire.center(), egui::Align2::CENTER_CENTER, "Fire", FontId::proportional(10.5), fire_col);
+
+    resp_fire.clicked()
 }
 
 /// Top-right semi-transparent utility pill bar (`3D`/`2D` | `Guides` | `Target` | `BC4`).

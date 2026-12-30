@@ -38,6 +38,7 @@ pub struct GlSceneParams {
     pub show_target: bool,
     pub target_scale: f32,
     pub corner_radius_px: f32,
+    pub muzzle_flash: f32,
 }
 
 pub struct GlOpticRenderer {
@@ -169,6 +170,7 @@ impl GlOpticRenderer {
             set_mat4(gl, res.mesh_prog, "u_vp", &view_proj);
             set_vec3(gl, res.mesh_prog, "u_cam_pos", cam_pos);
             set_i32(gl, res.mesh_prog, "u_env", env_code);
+            set_f32(gl, res.mesh_prog, "u_muzzle_flash", params.muzzle_flash.clamp(0.0, 1.0));
             gl.bind_vertex_array(Some(res.housing_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, res.housing_vert_count);
 
@@ -966,6 +968,26 @@ out vec4 frag_col;
 
 uniform vec3 u_cam_pos;
 uniform int u_env;
+uniform float u_muzzle_flash;
+
+float hash3(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p.zxy, p.yxz + 19.19);
+    return fract(p.x * p.y * p.z);
+}
+
+vec3 envReflect(vec3 R, int env) {
+    float h = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+    if (env == 1) {
+        return mix(vec3(0.35, 0.45, 0.54), vec3(0.58, 0.80, 1.0), h);
+    } else if (env == 2) {
+        return mix(vec3(0.18, 0.10, 0.24), mix(vec3(1.0, 0.46, 0.52), vec3(0.24, 0.14, 0.42), h), smoothstep(0.18, 0.82, h));
+    } else if (env == 3) {
+        vec3 neon = mix(vec3(0.12, 0.72, 0.96), vec3(0.95, 0.22, 0.56), smoothstep(-0.4, 0.4, R.x));
+        return mix(vec3(0.06, 0.08, 0.14), neon * 0.65, smoothstep(0.25, 0.75, h));
+    }
+    return mix(vec3(0.14, 0.15, 0.18), vec3(0.62, 0.64, 0.68), pow(h, 1.4));
+}
 
 void main() {
     vec3 N = normalize(v_wnorm);
@@ -982,6 +1004,14 @@ void main() {
         return;
     }
 
+    // 3D bead-blasted anodized aluminum micro-grain normal perturbation (mat 0.0 & 3.0)
+    float grain_hi = hash3(floor(v_wpos * 240.0)) - 0.5;
+    float grain_mid = sin(v_wpos.x * 190.0 + v_wpos.y * 165.0) * cos(v_wpos.z * 210.0) * 0.5;
+    if (v_mat < 0.5 || v_mat > 2.5) {
+        vec3 micro = vec3(grain_hi, grain_mid, -grain_hi) * (v_mat > 2.5 ? 0.055 : 0.042);
+        N = normalize(N + micro);
+    }
+
     // Procedural machined knurling on tactical turrets (mat 2.0) and anti-glare threads inside barrel (mat 1.0)
     if (v_mat > 1.5 && v_mat < 2.5) {
         float ang = atan(v_wpos.z, v_wpos.x) * 42.0 + atan(v_wpos.y, v_wpos.z) * 24.0;
@@ -992,22 +1022,30 @@ void main() {
         N = normalize(N + vec3(0.0, 0.0, baffle));
     }
 
-    // Base albedo & roughness per material
-    vec3 albedo = vec3(0.095, 0.102, 0.122); // Matte anodized housing
-    float spec_str = 0.28;
-    float shininess = 26.0;
+    // Base albedo & roughness per material (with subtle bead-blast variation)
+    vec3 albedo = vec3(0.095, 0.102, 0.122) + grain_hi * 0.008; // Matte anodized housing
+    float spec_str = 0.30;
+    float shininess = 28.0;
+    float refl_str = 0.16;
     if (v_mat > 0.5 && v_mat < 1.5) {
-        albedo = vec3(0.032, 0.034, 0.042); // Inner anti-reflection tube
+        albedo = vec3(0.030, 0.032, 0.040); // Inner anti-reflection tube
         spec_str = 0.05;
         shininess = 10.0;
+        refl_str = 0.02;
     } else if (v_mat > 1.5 && v_mat < 2.5) {
-        albedo = vec3(0.115, 0.122, 0.145); // Knurled turrets
-        spec_str = 0.36;
-        shininess = 34.0;
+        albedo = vec3(0.118, 0.126, 0.150); // Knurled turrets
+        spec_str = 0.38;
+        shininess = 36.0;
+        refl_str = 0.20;
     } else if (v_mat > 2.5) {
-        albedo = vec3(0.072, 0.076, 0.092); // Rail mount
-        spec_str = 0.20;
+        albedo = vec3(0.070, 0.075, 0.090) + grain_hi * 0.006; // Parkerized steel rail & mounts
+        spec_str = 0.24;
+        shininess = 22.0;
+        refl_str = 0.12;
     }
+
+    // Procedural cavity AO darkening in lower mount crevices & rail slots
+    float cavity_ao = mix(0.76, 1.0, smoothstep(-0.55, 0.15, v_wpos.y + N.y * 0.22));
 
     // Environment-matched key light, hemisphere ambient, and directional Fresnel rim light
     vec3 L_key = normalize(vec3(-0.45, 0.72, 0.52));
@@ -1044,7 +1082,18 @@ void main() {
     float rim_dir = max(dot(N, L_rim), 0.0) * 0.65 + 0.35;
     vec3 rim = rim_col * fres * rim_dir * (v_mat > 0.5 && v_mat < 1.5 ? 0.08 : 0.42);
 
-    vec3 color = albedo * (amb + key_col * ndl * 0.85) + key_col * spec * 0.22 + rim;
+    // Environment-matched Fresnel metallic bevel reflection
+    vec3 R = reflect(-V, N);
+    vec3 env_spec = envReflect(R, u_env) * (0.04 + fres * 0.32) * refl_str;
+
+    // Warm orange-gold muzzle flash illumination during Test Shot recoil kick
+    vec3 flash_light = vec3(0.0);
+    if (u_muzzle_flash > 0.005) {
+        float fwd = clamp(max(-N.z, 0.0) * 0.72 + max(N.y * 0.35, 0.0) + fres * 0.55, 0.0, 1.3);
+        flash_light = vec3(1.0, 0.56, 0.16) * (u_muzzle_flash * fwd * (v_mat > 0.5 && v_mat < 1.5 ? 0.18 : 0.62));
+    }
+
+    vec3 color = (albedo * (amb + key_col * ndl * 0.85) + key_col * spec * 0.22 + rim + env_spec) * cavity_ao + flash_light;
     frag_col = vec4(color, 1.0);
 }
 "#;

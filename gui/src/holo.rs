@@ -173,17 +173,6 @@ impl HoloConfig {
         }
     }
 
-    pub fn shape_slot_index(self_style: HoloStyle) -> usize {
-        match self_style {
-            HoloStyle::EoTechRing | HoloStyle::CustomPng => 0,
-            HoloStyle::CleanDot => 1,
-            HoloStyle::Chevron => 2,
-            HoloStyle::Crosshair => 3,
-            HoloStyle::SegmentedArc => 4,
-            HoloStyle::TPost => 5,
-        }
-    }
-
     pub fn selected_targets(&self) -> Vec<(&'static str, u64)> {
         let mut out = Vec::new();
         if self.apply_pistol_holo {
@@ -425,15 +414,8 @@ pub fn render_holo_preview(mask: &GrayImage, color: [u8; 3], hot_core: bool, bri
     out
 }
 
-/// Patch all holo/red-dot reticle color, emissive, and 18 per-optic `RETICLE_SCALE` slots in a vanilla
-/// `weapon_surface_presets.zmt`. Fails closed if magic or any param hash doesn't match GTA VI 1.0.2.1.
-pub fn patch_weapon_surface_presets(
-    vanilla: &[u8],
-    color: [u8; 3],
-    hot_core: bool,
-    brightness: f32,
-    optic_scale: f32,
-) -> Result<Vec<u8>, String> {
+/// Validate `PSIN` header and all 26 GTA VI 1.0.2.1 reticle parameter hashes without mutating bytes.
+pub fn validate_vanilla_wsp_bytes(vanilla: &[u8]) -> Result<(), String> {
     if vanilla.len() < 0x16_0000 || &vanilla[0..4] != b"PSIN" {
         return Err("Not a valid uncompressed PSIN weapon_surface_presets.zmt file.".into());
     }
@@ -459,6 +441,19 @@ pub fn patch_weapon_surface_presets(
     for &(off, _) in WSP_RETICLE_SCALE_SLOTS {
         check_hash(off, HASH_RETICLE_SCALE)?;
     }
+    Ok(())
+}
+
+/// Patch all holo/red-dot reticle color, emissive, and 18 per-optic `RETICLE_SCALE` slots in a vanilla
+/// `weapon_surface_presets.zmt`. Fails closed if magic or any param hash doesn't match GTA VI 1.0.2.1.
+pub fn patch_weapon_surface_presets(
+    vanilla: &[u8],
+    color: [u8; 3],
+    hot_core: bool,
+    brightness: f32,
+    optic_scale: f32,
+) -> Result<Vec<u8>, String> {
+    validate_vanilla_wsp_bytes(vanilla)?;
 
     let mut out = vanilla.to_vec();
     let rgba = [color[0], color[1], color[2], 255u8];
@@ -487,39 +482,70 @@ pub fn patch_weapon_surface_presets(
     Ok(out)
 }
 
-/// Write `<runner>\mods\custom-optics-live.ini` so a running BesoOptics Live plugin syncs immediately.
-pub fn write_live_ini(runner: &Path, cfg: &HoloConfig) -> std::io::Result<()> {
-    let dir = runner.join("mods");
-    std::fs::create_dir_all(&dir)?;
-    let content = format!(
-        "rgb={},{},{}\nshape_idx={}\nsize_mult={:.2}\nbrightness={:.2}\nhot_core={}\n",
-        cfg.color[0],
-        cfg.color[1],
-        cfg.color[2],
-        HoloConfig::shape_slot_index(cfg.style),
-        cfg.optic_scale,
-        cfg.brightness,
-        if cfg.hot_core { 1 } else { 0 }
-    );
-    std::fs::write(dir.join("custom-optics-live.ini"), content)
+/// Global persistent backup path (`%LOCALAPPDATA%\BesoOptics\weapon_surface_presets.zmt.vanilla`)
+/// so switching runners or clicking Restore Vanilla never loses the user's verified vanilla `.zmt`.
+pub fn global_wsp_cache_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| {
+        PathBuf::from(d)
+            .join("BesoOptics")
+            .join("weapon_surface_presets.zmt.vanilla")
+    })
 }
 
-/// Auto-locate a vanilla `weapon_surface_presets.zmt` backup for RGB color patching.
-pub fn find_vanilla_wsp(runner: &Path) -> Option<PathBuf> {
+/// Verify `src` is a valid GTA VI 1.0.2.1 PSIN `.zmt` and cache a pristine copy in `%LOCALAPPDATA%\BesoOptics\`.
+pub fn cache_vanilla_wsp_if_valid(src: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(src).ok()?;
+    validate_vanilla_wsp_bytes(&bytes).ok()?;
+    let cache = global_wsp_cache_path()?;
+    if cache == src {
+        return Some(cache);
+    }
+    if let Some(parent) = cache.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !cache.is_file() {
+        let _ = std::fs::write(&cache, &bytes);
+    }
+    if cache.is_file() {
+        Some(cache)
+    } else {
+        Some(src.to_path_buf())
+    }
+}
+
+/// Auto-locate a valid vanilla `weapon_surface_presets.zmt` across the global cache and ALL detected runners.
+pub fn find_vanilla_wsp_across(runners: &[PathBuf]) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if runner.is_dir() {
-        let data_dir = runner.join("mods").join("platform").join("data");
-        candidates.push(data_dir.join("weapon_surface_presets.zmt.vanilla"));
-        candidates.push(data_dir.join("weapon_surface_presets.zmt"));
+    if let Some(cache) = global_wsp_cache_path() {
+        candidates.push(cache);
+    }
+    for runner in runners {
+        if runner.is_dir() {
+            let data_dir = runner.join("mods").join("platform").join("data");
+            candidates.push(data_dir.join("weapon_surface_presets.zmt.vanilla"));
+            candidates.push(data_dir.join("weapon_surface_presets.zmt"));
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("weapon_surface_presets.zmt"));
             candidates.push(dir.join("weapon_surface_presets.zmt.vanilla"));
+            candidates.push(dir.join("weapon_surface_presets.zmt"));
         }
     }
     candidates.push(PathBuf::from(r"D:\optics-work\meta\wsp_raw\data.rpf\data\weapon_surface_presets.zmt"));
-    candidates.into_iter().find(|p| p.is_file())
+    for cand in candidates {
+        if cand.is_file() {
+            if let Some(cached) = cache_vanilla_wsp_if_valid(&cand) {
+                return Some(cached);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-locate a vanilla `weapon_surface_presets.zmt` backup for a single runner.
+pub fn find_vanilla_wsp(runner: &Path) -> Option<PathBuf> {
+    find_vanilla_wsp_across(&[runner.to_path_buf()])
 }
 
 #[cfg(test)]
