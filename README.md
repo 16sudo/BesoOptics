@@ -16,6 +16,7 @@ Grab `BesoOptics-v2.5.0.zip` from the [Releases](../../releases) page (or [beso.
 
 - A GTA VI PC runner (VODKA, Darner, Tequila, Victory, LARP, etc.)
 - [VISE](https://github.com/letilav0/VISE) (`plugins\vise-textures.asi` + `plugins\vise-vfs.asi`) — **or click `You Do It` inside BesoOptics to auto-install VISE with SHA-256 verification and automatic offline fallback.**
+- A legal copy of GTA VI 
 
 ## Install
 
