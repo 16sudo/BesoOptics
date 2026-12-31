@@ -218,8 +218,8 @@ impl ViewportCache {
 
 /// Compute square viewport side so the bottom environment switcher ALWAYS fits cleanly without clipping.
 fn compute_stage_side(ui: &egui::Ui) -> f32 {
-    let max_h = (ui.available_height() - 40.0).max(220.0);
-    ui.available_width().min(max_h).clamp(220.0, 460.0)
+    let max_h = (ui.available_height() - 40.0).max(240.0);
+    ui.available_width().min(max_h).clamp(240.0, 520.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,7 +488,13 @@ fn draw_action_pills(ui: &mut egui::Ui, p: &egui::Painter, bar_rect: Rect, sway:
     } else if resp_sway.hovered() {
         p.rect_filled(r_sway.shrink(0.5), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
     }
-    let sway_col = lerp_color(tp.text_secondary, Color32::WHITE, t_sway.max(if resp_sway.hovered() { 0.5 } else { 0.0 }));
+    let sway_col = if t_sway > 0.35 {
+        lerp_color(tp.text_secondary, tp.accent_fg, t_sway)
+    } else if resp_sway.hovered() {
+        tp.text_primary
+    } else {
+        tp.text_secondary
+    };
     p.text(r_sway.center(), egui::Align2::CENTER_CENTER, "Sway", FontId::proportional(10.5), sway_col);
 
     // Right slot: Fire recoil test button
@@ -505,8 +511,10 @@ fn draw_action_pills(ui: &mut egui::Ui, p: &egui::Painter, bar_rect: Rect, sway:
     } else if resp_fire.hovered() {
         p.rect_filled(r_fire.shrink(0.5), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 22));
     }
-    let fire_col = if resp_fire.hovered() || resp_fire.is_pointer_button_down_on() {
-        Color32::WHITE
+    let fire_col = if resp_fire.is_pointer_button_down_on() {
+        tp.accent_fg
+    } else if resp_fire.hovered() {
+        tp.text_primary
     } else {
         tp.text_secondary
     };
@@ -556,7 +564,13 @@ fn draw_utility_pills(
         } else if resp.hovered() {
             p.rect_filled(r.shrink(0.5), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
         }
-        let col = lerp_color(tp.text_secondary, Color32::WHITE, t.max(if resp.hovered() { 0.5 } else { 0.0 }));
+        let col = if t > 0.35 {
+            lerp_color(tp.text_secondary, tp.accent_fg, t)
+        } else if resp.hovered() {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        };
         p.text(r.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(10.5), col);
     };
 

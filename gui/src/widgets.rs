@@ -76,7 +76,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
         }
         let active_t = (1.0 - (anim_idx - i as f32).abs()).clamp(0.0, 1.0);
         let hover_t = if resp.hovered() { 0.3 } else { 0.0 };
-        let col = lerp_color(tp.text_secondary, Color32::WHITE, (active_t + hover_t).clamp(0.0, 1.0));
+        let active_text = if accent_active { tp.accent_fg } else { tp.text_primary };
+        let col = lerp_color(tp.text_secondary, active_text, (active_t + hover_t).clamp(0.0, 1.0));
         p.text(
             seg_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -86,23 +87,6 @@ pub fn segmented_control<T: Copy + PartialEq>(
         );
     }
     changed
-}
-
-pub fn compact_segmented<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    selected: &mut T,
-    items: &[(T, &str)],
-    item_w: f32,
-    height: f32,
-    accent_active: bool,
-) -> bool {
-    let total_w = item_w * items.len() as f32 + 5.0;
-    ui.allocate_ui(Vec2::new(total_w, height), |ui| {
-        ui.set_width(total_w);
-        segmented_control(ui, id_salt, selected, items, height, accent_active)
-    })
-    .inner
 }
 
 /// Matte iOS pill switch using the active theme accent.
@@ -132,7 +116,8 @@ pub fn ios_switch_row(ui: &mut egui::Ui, id_salt: &str, label: &str, sub: Option
 
             let knob_r = 7.5;
             let kx = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
-            p.circle_filled(Pos2::new(kx, rect.center().y), knob_r, Color32::WHITE);
+            let knob_col = lerp_color(Color32::WHITE, tp.accent_fg, t);
+            p.circle_filled(Pos2::new(kx, rect.center().y), knob_r, knob_col);
         });
     });
     changed
@@ -371,9 +356,60 @@ pub fn primary_button(ui: &mut egui::Ui, id_salt: &str, label: &str, enabled: bo
         egui::Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.5),
-        if enabled { Color32::WHITE } else { tp.text_secondary },
+        if enabled { tp.accent_fg } else { tp.text_secondary },
     );
     enabled && resp.clicked()
+}
+
+/// Clean left-rail navigation row with subtle pill active state and optional right status dot.
+pub fn nav_rail_item(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    active: bool,
+    status_dot: Option<Color32>,
+) -> bool {
+    let tp = pal();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt).with("h"), resp.hovered(), ANIM_SECS);
+    let act = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt).with("a"), active, ANIM_SECS);
+    let p = ui.painter();
+    if act > 0.01 {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            lerp_color(tp.bg_input, tp.seg_neutral, act),
+        );
+        // Subtle 2.5px left indicator bar
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 2.0, rect.top() + 8.0),
+            Pos2::new(rect.left() + 4.5, rect.bottom() - 8.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(2), tp.accent);
+    } else if hov > 0.01 {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (hov * 14.0) as u8),
+        );
+    }
+    let text_col = lerp_color(tp.text_secondary, tp.text_primary, act.max(hov * 0.7));
+    p.text(
+        Pos2::new(rect.left() + 13.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    if let Some(dot) = status_dot {
+        p.circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 3.4, dot);
+    }
+    resp.clicked()
 }
 
 /// Matte secondary dark button.
@@ -393,54 +429,6 @@ pub fn secondary_button(ui: &mut egui::Ui, id_salt: &str, label: &str, enabled: 
         if enabled { tp.text_primary } else { tp.text_tertiary },
     );
     enabled && resp.clicked()
-}
-
-/// Clean vector gear icon button for the top header Settings toggle (no emoji).
-/// Shows a subtle amber notification dot in the top-right corner when `alert_dot` is true.
-pub fn icon_gear_button(ui: &mut egui::Ui, id_salt: &str, active: bool, alert_dot: bool) -> bool {
-    let tp = pal();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(Id::new(id_salt), resp.hovered(), ANIM_SECS);
-    let act_t = ui
-        .ctx()
-        .animate_bool_with_time(Id::new(id_salt).with("act"), active, ANIM_SECS);
-    let p = ui.painter();
-    let bg = if active {
-        lerp_color(tp.bg_input, tp.accent, act_t)
-    } else {
-        lerp_color(tp.bg_input, tp.bg_input_hover, hov)
-    };
-    p.rect_filled(rect, CornerRadius::same(8), bg);
-
-    let c = rect.center();
-    let fg = if active {
-        Color32::WHITE
-    } else {
-        lerp_color(tp.text_secondary, tp.text_primary, hov)
-    };
-    // Crisp 8-tooth vector gear wheel
-    let st = Stroke::new(1.5_f32, fg);
-    p.circle_stroke(c, 4.6, st);
-    let tooth_st = Stroke::new(1.8_f32, fg);
-    for i in 0..8 {
-        let a = (i as f32) * std::f32::consts::FRAC_PI_4 + act_t * 0.4;
-        let (s, cs) = a.sin_cos();
-        p.line_segment(
-            [Pos2::new(c.x + cs * 5.2, c.y + s * 5.2), Pos2::new(c.x + cs * 7.2, c.y + s * 7.2)],
-            tooth_st,
-        );
-    }
-    if alert_dot && !active {
-        p.circle_filled(Pos2::new(rect.right() - 5.5, rect.top() + 5.5), 3.2, crate::theme::STATUS_WARN);
-    }
-    resp.on_hover_text(if alert_dot {
-        "Settings & Troubleshooting (issues detected)"
-    } else {
-        "Theme, Updates & Troubleshooting"
-    })
-    .clicked()
 }
 
 /// Subtle borderless ghost/text button (for `Restore Vanilla` on far-left footer).

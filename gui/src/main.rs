@@ -48,8 +48,8 @@ use viewport::{
     ScopeMagnification, ViewportCache, ViewportToggles,
 };
 use widgets::{
-    collapsible_section, compact_segmented, ghost_danger_button, hairline_slider, icon_gear_button, ios_switch_row,
-    paint_toast, png_drop_strip, primary_button, secondary_button, segmented_control, surface_card, swatch_picker,
+    collapsible_section, ghost_danger_button, hairline_slider, ios_switch_row, nav_rail_item, paint_toast,
+    png_drop_strip, primary_button, secondary_button, segmented_control, surface_card, swatch_picker,
 };
 
 const PREVIEW_SIZE: u32 = 512;
@@ -129,7 +129,7 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: UiTheme::ViceSunset,
+            theme: UiTheme::Obsidian,
             default_3d: true,
         }
     }
@@ -871,91 +871,146 @@ impl BesoOpticsApp {
         }
     }
 
-    fn draw_header(&mut self, ctx: &egui::Context) {
+    fn draw_nav_rail(&mut self, ctx: &egui::Context) {
         let tp = pal();
-        egui::TopBottomPanel::top("beso_header")
-            .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin {
-                left: 20,
-                right: 20,
-                top: 12,
-                bottom: 10,
-            }))
+        egui::SidePanel::left("beso_nav_rail")
+            .exact_width(184.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(tp.bg_card)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 14,
+                        bottom: 12,
+                    }),
+            )
             .show(ctx, |ui| {
-                // Subtle 2px Vice Sunset top window ribbon matching the new banner
-                let full_top = Rect::from_min_max(
+                // Optional 2px top ribbon only for themes that define one (Obsidian has None)
+                let top_rect = Rect::from_min_max(
                     Pos2::new(0.0, 0.0),
                     Pos2::new(ctx.screen_rect().width(), 2.0),
                 );
-                paint_top_ribbon(ui.painter(), full_top);
+                paint_top_ribbon(ui.painter(), top_rect);
 
+                // Compact Brand Header
                 ui.horizontal(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     logo::paint_logo_tex(ui.painter(), logo_rect, &self.logo_tex);
                     ui.add_space(4.0);
-                    ui.label(RichText::new("BesoOptics").size(17.0).strong().color(tp.text_primary));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("BesoOptics").size(14.5).strong().color(tp.text_primary));
+                        ui.label(RichText::new(format!("GTA VI · v{CURRENT_VERSION}")).monospace().size(9.5).color(tp.text_tertiary));
+                    });
+                });
 
-                    // Clean version pill badge inspired by the banner (`GTA VI · v2.3`)
-                    let badge_txt = "GTA VI · v2.3";
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(badge_txt.into(), FontId::monospace(10.0), tp.text_secondary);
-                    let (b_rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 20.0), Sense::hover());
-                    ui.painter().rect_filled(b_rect, CornerRadius::same(10), tp.bg_input);
-                    ui.painter().galley(
-                        Pos2::new(b_rect.left() + 8.0, b_rect.center().y - galley.size().y * 0.5),
-                        galley,
-                        tp.text_secondary,
-                    );
+                ui.add_space(16.0);
+                ui.label(RichText::new("STUDIO").monospace().size(9.5).color(tp.text_tertiary));
+                ui.add_space(4.0);
 
-                    // Subtle clickable GitHub update pill when a newer release is available
-                    if let Some(UpdateStatus::UpdateAvailable { latest_tag, url }) = self.update_status.clone() {
-                        ui.add_space(4.0);
-                        let upd_txt = format!("Update {latest_tag}");
-                        let ug = ui
-                            .painter()
-                            .layout_no_wrap(upd_txt, FontId::proportional(10.5), Color32::WHITE);
-                        let (ur, uresp) = ui.allocate_exact_size(Vec2::new(ug.size().x + 16.0, 20.0), Sense::click());
-                        let fill = if uresp.hovered() { tp.accent_hover } else { tp.accent };
-                        ui.painter().rect_filled(ur, CornerRadius::same(10), fill);
-                        ui.painter().galley(
-                            Pos2::new(ur.left() + 8.0, ur.center().y - ug.size().y * 0.5),
-                            ug,
-                            Color32::WHITE,
-                        );
-                        if uresp.on_hover_text("Open latest BesoOptics release on GitHub").clicked() {
-                            open_url_in_browser(&url);
+                if nav_rail_item(
+                    ui,
+                    "nav_holo",
+                    "Red Dots & Holos",
+                    !self.settings_open && self.tab == ActiveTab::Holo,
+                    None,
+                ) {
+                    self.tab = ActiveTab::Holo;
+                    self.settings_open = false;
+                }
+                ui.add_space(2.0);
+                if nav_rail_item(
+                    ui,
+                    "nav_scope",
+                    "Sniper & Scopes",
+                    !self.settings_open && self.tab == ActiveTab::Scope,
+                    None,
+                ) {
+                    self.tab = ActiveTab::Scope;
+                    self.settings_open = false;
+                }
+                ui.add_space(2.0);
+                if nav_rail_item(
+                    ui,
+                    "nav_sandbox",
+                    "Crosshair Sandbox",
+                    !self.settings_open && self.tab == ActiveTab::Sandbox,
+                    None,
+                ) {
+                    self.tab = ActiveTab::Sandbox;
+                    self.settings_open = false;
+                }
+
+                // Bottom section: Settings, Update pill, Active Port pill
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let diag_dot = if self.diag_report.has_issues() {
+                        Some(STATUS_WARN)
+                    } else {
+                        Some(STATUS_OK)
+                    };
+                    if nav_rail_item(ui, "nav_settings", "Settings & Help", self.settings_open, diag_dot) {
+                        self.settings_open = !self.settings_open;
+                        if self.settings_open {
+                            self.refresh_diagnostics();
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_gear_button(
-                            ui,
-                            "btn_header_settings",
-                            self.settings_open,
-                            self.diag_report.has_issues(),
-                        ) {
-                            self.settings_open = !self.settings_open;
-                            if self.settings_open {
-                                self.refresh_diagnostics();
-                            }
-                        }
+                    ui.add_space(6.0);
+
+                    // Active runner port summary strip
+                    let active_port_name = self
+                        .detected_ports
+                        .iter()
+                        .find(|p| p.path == Path::new(self.runner_dir.trim()))
+                        .map(|p| p.name.as_str())
+                        .unwrap_or(if Path::new(self.runner_dir.trim()).is_dir() {
+                            "Custom Folder"
+                        } else {
+                            "No Port Found"
+                        });
+                    let installed = self.diag_report.active_dgtex_count;
+                    let port_sub = if installed > 0 {
+                        format!("{installed} active")
+                    } else {
+                        "Default".into()
+                    };
+                    let (pr, presp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    let pfill = if presp.hovered() { tp.bg_input_hover } else { tp.bg_input };
+                    ui.painter().rect_filled(pr, CornerRadius::same(8), pfill);
+                    ui.painter().text(
+                        Pos2::new(pr.left() + 10.0, pr.center().y - 6.0),
+                        egui::Align2::LEFT_CENTER,
+                        active_port_name,
+                        FontId::proportional(11.5),
+                        tp.text_primary,
+                    );
+                    ui.painter().text(
+                        Pos2::new(pr.left() + 10.0, pr.center().y + 7.5),
+                        egui::Align2::LEFT_CENTER,
+                        &port_sub,
+                        FontId::monospace(9.5),
+                        tp.text_tertiary,
+                    );
+                    if presp.on_hover_text("Open Settings & Troubleshooting").clicked() {
+                        self.settings_open = true;
+                        self.refresh_diagnostics();
+                    }
+
+                    if let Some(UpdateStatus::UpdateAvailable { latest_tag, url }) = self.update_status.clone() {
                         ui.add_space(6.0);
-                        if compact_segmented(
+                        if primary_button(
                             ui,
-                            "main_mode_tabs",
-                            &mut self.tab,
-                            &[
-                                (ActiveTab::Holo, "Red Dots & Holos"),
-                                (ActiveTab::Scope, "Sniper & Scopes"),
-                                (ActiveTab::Sandbox, "Sandbox"),
-                            ],
-                            124.0,
-                            30.0,
+                            "btn_rail_upd",
+                            &format!("Update {latest_tag}"),
                             true,
+                            Vec2::new(ui.available_width(), 28.0),
                         ) {
-                            self.settings_open = false;
+                            open_url_in_browser(&url);
                         }
-                    });
+                    }
                 });
             });
     }
@@ -966,7 +1021,7 @@ impl BesoOpticsApp {
             .frame(egui::Frame::NONE.fill(tp.bg_card).inner_margin(egui::Margin::symmetric(20, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ghost_danger_button(ui, "btn_restore", "Restore Vanilla", !self.busy, Vec2::new(108.0, 32.0)) {
+                    if ghost_danger_button(ui, "btn_restore", "Reset to Default", !self.busy, Vec2::new(118.0, 32.0)) {
                         self.restore_vanilla();
                     }
 
@@ -1230,19 +1285,28 @@ impl BesoOpticsApp {
         let mut trigger_rollback_xinput = false;
 
         surface_card(ui, "Troubleshooting & Health Check", Some(diag_badge), |ui| {
+            let row_w = ui.available_width();
             for (idx, item) in self.diag_report.items.iter().enumerate() {
                 let dot_col = match item.severity {
                     CheckSeverity::Ok => STATUS_OK,
                     CheckSeverity::Warn => STATUS_WARN,
                     CheckSeverity::Error => STATUS_ERR,
                 };
+                let text_max_w = if item.fix.is_some() {
+                    (row_w - 108.0).max(120.0)
+                } else {
+                    (row_w - 22.0).max(120.0)
+                };
                 ui.horizontal(|ui| {
                     let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.6, dot_col);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(&item.title).size(11.5).strong().color(tp.text_primary));
-                        ui.label(RichText::new(&item.detail).size(10.5).color(tp.text_tertiary));
+                    ui.allocate_ui(Vec2::new(text_max_w, 0.0), |ui| {
+                        ui.set_max_width(text_max_w);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(&item.title).size(11.5).strong().color(tp.text_primary));
+                            ui.label(RichText::new(&item.detail).size(10.5).color(tp.text_tertiary));
+                        });
                     });
                     if let Some(fix) = item.fix {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1901,53 +1965,51 @@ impl BesoOpticsApp {
             });
 
             hairline_sep(ui);
-            ui.label(RichText::new("Install On").size(11.0).color(tp.text_secondary));
+            ui.label(RichText::new("Apply To").size(11.0).color(tp.text_secondary));
             ui.add_space(3.0);
-            if self.holo_cfg.style == HoloStyle::CustomPng {
-                segmented_control(
-                    ui,
-                    "holo_install_mode_png",
-                    &mut self.holo_install_mode,
-                    &[
-                        (HoloInstallMode::AllSights, "All Red Dots & Holos"),
-                        (HoloInstallMode::PickSights, "Pick Sights"),
-                    ],
-                    26.0,
-                    false,
-                );
-            } else {
-                segmented_control(
-                    ui,
-                    "holo_install_mode_all",
-                    &mut self.holo_install_mode,
-                    &[
-                        (HoloInstallMode::AllSights, "All Sights"),
-                        (HoloInstallMode::LiveSixPack, "6-Shape Pack"),
-                        (HoloInstallMode::PickSights, "Pick Sights"),
-                    ],
-                    26.0,
-                    false,
-                );
+            let mut pick_custom = self.holo_install_mode != HoloInstallMode::AllSights;
+            if segmented_control(
+                ui,
+                "holo_install_simple",
+                &mut pick_custom,
+                &[(false, "All Red Dots"), (true, "Choose Sights")],
+                26.0,
+                false,
+            ) {
+                self.holo_install_mode = if pick_custom {
+                    HoloInstallMode::PickSights
+                } else {
+                    HoloInstallMode::AllSights
+                };
             }
 
             ui.add_space(4.0);
-            match self.holo_install_mode {
-                HoloInstallMode::AllSights => {
-                    ui.label(
-                        RichText::new("Applies this reticle to every pistol & rifle red-dot and holo sight.")
-                            .size(10.5)
-                            .color(tp.text_tertiary),
-                    );
+            if !pick_custom {
+                ui.label(
+                    RichText::new("Replaces every pistol & rifle red-dot and holo sight with this reticle.")
+                        .size(10.5)
+                        .color(tp.text_tertiary),
+                );
+            } else {
+                ui.add_space(2.0);
+                if self.holo_cfg.style != HoloStyle::CustomPng {
+                    let mut mix_pack = self.holo_install_mode == HoloInstallMode::LiveSixPack;
+                    if ios_switch_row(
+                        ui,
+                        "h_t_mix",
+                        "Different Shape Per Sight",
+                        Some("Gives each of the 6 gun-store sights its own built-in shape"),
+                        &mut mix_pack,
+                    ) {
+                        self.holo_install_mode = if mix_pack {
+                            HoloInstallMode::LiveSixPack
+                        } else {
+                            HoloInstallMode::PickSights
+                        };
+                    }
+                    ui.add_space(3.0);
                 }
-                HoloInstallMode::LiveSixPack => {
-                    ui.label(
-                        RichText::new("Puts a unique shape on each sight slot across the Gun Store.")
-                            .size(10.5)
-                            .color(tp.text_tertiary),
-                    );
-                }
-                HoloInstallMode::PickSights => {
-                    ui.add_space(2.0);
+                if self.holo_install_mode != HoloInstallMode::LiveSixPack {
                     ios_switch_row(ui, "h_t_pi", "Pistol Holo", None, &mut self.holo_cfg.apply_pistol_holo);
                     ui.add_space(2.0);
                     ios_switch_row(ui, "h_t_ri", "Rifle Holos", None, &mut self.holo_cfg.apply_rifle_holo);
@@ -2232,7 +2294,7 @@ impl BesoOpticsApp {
                             egui::Align2::CENTER_CENTER,
                             &port.name,
                             FontId::proportional(11.0),
-                            if active { Color32::WHITE } else { tp.text_secondary },
+                            if active { tp.accent_fg } else { tp.text_secondary },
                         );
                         if resp.clicked() {
                             if self.wsp_source_path.is_none() {
@@ -2431,34 +2493,56 @@ impl eframe::App for BesoOpticsApp {
         }
 
         self.refresh_previews_if_needed(ctx);
-        self.draw_header(ctx);
         self.draw_footer(ctx);
+        self.draw_nav_rail(ctx);
 
         let tp = pal();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin::symmetric(20, 8)))
+        egui::SidePanel::right("beso_right_inspector")
+            .exact_width(384.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(tp.bg_app)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 12,
+                        bottom: 8,
+                    }),
+            )
             .show(ctx, |ui| {
-                ui.columns(2, |cols| {
-                    cols[0].vertical(|ui| {
-                        self.draw_left_column(ui);
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("right_inspector_scroll")
-                        .auto_shrink([false, false])
-                        .show(&mut cols[1], |ui| {
-                            if self.settings_open {
-                                self.draw_settings_inspector(ui);
-                            } else {
-                                match self.tab {
-                                    ActiveTab::Holo => self.draw_holo_inspector(ui),
-                                    ActiveTab::Scope => self.draw_scope_inspector(ui),
-                                    ActiveTab::Sandbox => self.draw_sandbox_inspector(ui),
-                                }
+                egui::ScrollArea::vertical()
+                    .id_salt("right_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.settings_open {
+                            self.draw_settings_inspector(ui);
+                        } else {
+                            match self.tab {
+                                ActiveTab::Holo => self.draw_holo_inspector(ui),
+                                ActiveTab::Scope => self.draw_scope_inspector(ui),
+                                ActiveTab::Sandbox => self.draw_sandbox_inspector(ui),
                             }
-                            ui.add_space(8.0);
-                            self.draw_runner_card(ui);
-                            ui.add_space(10.0);
-                        });
+                        }
+                        ui.add_space(8.0);
+                        self.draw_runner_card(ui);
+                        ui.add_space(10.0);
+                    });
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin::symmetric(18, 12)))
+            .show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let stage_w = avail.width().min((avail.height() - 68.0).max(260.0)).clamp(260.0, 500.0);
+                let total_h = (stage_w + 68.0).min(avail.height());
+                let x0 = avail.center().x - stage_w * 0.5;
+                let y0 = (avail.center().y - total_h * 0.5).max(avail.top());
+                let stage_rect = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(stage_w, total_h));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
+                    ui.set_width(stage_w);
+                    self.draw_left_column(ui);
                 });
             });
 
@@ -2632,7 +2716,13 @@ fn style_chip_grid<T: Copy + PartialEq>(
                 egui::Align2::CENTER_CENTER,
                 text,
                 FontId::proportional(11.5),
-                lerp_color(tp.text_secondary, Color32::WHITE, sel_t.max(if resp.hovered() { 0.4 } else { 0.0 })),
+                if active {
+                    lerp_color(tp.text_secondary, tp.accent_fg, sel_t)
+                } else if resp.hovered() {
+                    tp.text_primary
+                } else {
+                    tp.text_secondary
+                },
             );
             if resp.clicked() && !active {
                 on_select(item);
@@ -2796,8 +2886,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BesoOptics — GTA VI 3D Scope, Holo & Crosshair Studio")
-            .with_inner_size([1040.0, 660.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_inner_size([1120.0, 690.0])
+            .with_min_inner_size([960.0, 580.0])
             .with_icon(logo::build_window_icon())
             .with_drag_and_drop(true),
         ..Default::default()

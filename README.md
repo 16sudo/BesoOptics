@@ -10,7 +10,7 @@ BesoOptics writes native `DGTX v2` textures and patches the reticle color and sc
 
 ## Download
 
-Grab `BesoOptics-v2.4.0.zip` from the [Releases](../../releases) page. Everything you need is in the archive. No game assets are bundled.
+Grab `BesoOptics-v2.5.0.zip` from the [Releases](../../releases) page (or [beso.wtf](https://beso.wtf)). Everything you need is in the archive. No game assets are bundled.
 
 ## Requirements
 
@@ -36,7 +36,7 @@ If you'd rather skip the GUI, `Install-BesoOptics.cmd` does a prompt-based CLI i
 - **Crosshair Sandbox**: build a reticle from layers or draw on the mirrored pad (`Brush`, `Line` with `Shift` 45° snap, `Ring`, `Eraser`, 24-step `Ctrl+Z`/`Ctrl+Y` undo/redo). Save and load `.beso` presets, share `BESO1-...` crosshair codes, or export a PNG.
 - **3D preview**: orbit the sight on a slotted Picatinny rail / handgun slide, switch between 3D and 2D, check alignment against a range target, test ADS breathing (`Sway`) and recoil (`Fire`), and preview BC4 quantization in four lighting setups.
 - **Diagnostics & updates**: built-in runner health check in Settings (detects running game locks, corrupted `.dgtex` headers, missing VISE, `.off` proxy, stale plugins, and `.zmt` cache) with an expandable Troubleshooting & Fallbacks Guide, 1-click `Rollback xinput`, Copy Support Report, and silent GitHub release update checks.
-- **Themes**: Vice Sunset by default. Midnight Blue, Miami Teal, and Graphite are in Settings.
+- **Themes**: Obsidian (clean monochrome) by default. Midnight Blue, Graphite, Miami Teal, and Vice Sunset are in Settings.
 
 ## Troubleshooting & Fallbacks
 
@@ -52,7 +52,11 @@ Open **Settings (gear icon) → Troubleshooting & Health Check** inside `BesoOpt
 
 ## Uninstall
 
-Open `BesoOptics.exe` and click **Restore Vanilla** in the bottom-left. That removes the custom `.dgtex` files and `.zmt` overrides.
+Open `BesoOptics.exe` and click **Reset to Default** in the bottom-left. That removes all custom `.dgtex` files and `.zmt` overrides.
+
+## Frame Generation Note
+
+If your red-dot or holo crosshair stutters or shows a sideways double-image when panning left/right, that is a GTA VI engine + Frame Generation limitation (not a BesoOptics bug). GTA VI's holo sight shader does not output per-pixel motion vectors for the parallax reticle, so DLSS/FSR Frame Generation smears it across interpolated frames. Turning **Frame Generation OFF** eliminates it completely.
 
 ## Build from source
 

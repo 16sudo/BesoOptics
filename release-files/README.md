@@ -1,4 +1,4 @@
-# BesoOptics v2.4.0
+# BesoOptics v2.5.0
 
 Custom 3D scopes, holos, and red dots for GTA VI (1.0.2.1).
 
@@ -33,7 +33,7 @@ Click the gear icon in the top-right of the app to switch between Vice Sunset, M
 
 ## Uninstall
 
-Click **Restore Vanilla** in the bottom bar of `BesoOptics.exe`. It removes all custom `.dgtex` files and `.zmt` overrides. Or run `Install-BesoOptics.cmd` and choose **U**.
+Click **Reset to Default** in the bottom bar of `BesoOptics.exe`. It removes all custom `.dgtex` files and `.zmt` overrides. Or run `Install-BesoOptics.cmd` and choose **U**.
 
 ## Troubleshooting & Fallbacks
 

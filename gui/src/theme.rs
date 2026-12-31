@@ -28,62 +28,70 @@ static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTheme {
-    ViceSunset = 0,
+    Obsidian = 0,
     MidnightBlue = 1,
-    MiamiTeal = 2,
-    Graphite = 3,
+    Graphite = 2,
+    MiamiTeal = 3,
+    ViceSunset = 4,
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 4] = [
-        UiTheme::ViceSunset,
+    pub const ALL: [UiTheme; 5] = [
+        UiTheme::Obsidian,
         UiTheme::MidnightBlue,
-        UiTheme::MiamiTeal,
         UiTheme::Graphite,
+        UiTheme::MiamiTeal,
+        UiTheme::ViceSunset,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            UiTheme::ViceSunset => "Vice Sunset",
+            UiTheme::Obsidian => "Obsidian",
             UiTheme::MidnightBlue => "Midnight Blue",
-            UiTheme::MiamiTeal => "Miami Teal",
             UiTheme::Graphite => "Graphite",
+            UiTheme::MiamiTeal => "Miami Teal",
+            UiTheme::ViceSunset => "Vice Sunset",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            UiTheme::ViceSunset => "Matches banner · Deep twilight & Vice rose",
-            UiTheme::MidnightBlue => "Classic iOS matte slate & electric blue",
-            UiTheme::MiamiTeal => "Ocean Drive night charcoal & turquoise",
-            UiTheme::Graphite => "Neutral carbon & tactical amber",
+            UiTheme::Obsidian => "Default · Pure monochrome carbon & crisp white",
+            UiTheme::MidnightBlue => "Matte dark slate & restrained blue accent",
+            UiTheme::Graphite => "Neutral carbon & subtle warm amber",
+            UiTheme::MiamiTeal => "Dark charcoal & muted ocean teal",
+            UiTheme::ViceSunset => "Twilight plum & Vice rose accent",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            UiTheme::ViceSunset => "vice_sunset",
+            UiTheme::Obsidian => "obsidian",
             UiTheme::MidnightBlue => "midnight_blue",
-            UiTheme::MiamiTeal => "miami_teal",
             UiTheme::Graphite => "graphite",
+            UiTheme::MiamiTeal => "miami_teal",
+            UiTheme::ViceSunset => "vice_sunset",
         }
     }
 
     pub fn from_key(s: &str) -> Self {
         match s.trim() {
+            "obsidian" => UiTheme::Obsidian,
             "midnight_blue" => UiTheme::MidnightBlue,
-            "miami_teal" => UiTheme::MiamiTeal,
             "graphite" => UiTheme::Graphite,
-            _ => UiTheme::ViceSunset,
+            "miami_teal" => UiTheme::MiamiTeal,
+            "vice_sunset" => UiTheme::ViceSunset,
+            _ => UiTheme::Obsidian,
         }
     }
 
     fn from_u8(v: u8) -> Self {
         match v {
             1 => UiTheme::MidnightBlue,
-            2 => UiTheme::MiamiTeal,
-            3 => UiTheme::Graphite,
-            _ => UiTheme::ViceSunset,
+            2 => UiTheme::Graphite,
+            3 => UiTheme::MiamiTeal,
+            4 => UiTheme::ViceSunset,
+            _ => UiTheme::Obsidian,
         }
     }
 }
@@ -99,16 +107,33 @@ pub struct ThemePalette {
     pub text_secondary: Color32,
     pub text_tertiary: Color32,
     pub accent: Color32,
+    pub accent_fg: Color32,
     pub accent_hover: Color32,
     pub accent_press: Color32,
     pub accent_disabled: Color32,
-    /// Optional 3-stop top window ribbon `(left, mid, right)` echoing the Vice City banner.
+    /// Optional 3-stop top window ribbon `(left, mid, right)`.
     pub ribbon: Option<(Color32, Color32, Color32)>,
 }
 
 impl UiTheme {
     pub fn palette(self) -> ThemePalette {
         match self {
+            UiTheme::Obsidian => ThemePalette {
+                bg_app: Color32::from_rgb(10, 10, 12),       // #0a0a0c
+                bg_card: Color32::from_rgb(17, 17, 20),      // #111114
+                bg_input: Color32::from_rgb(26, 26, 31),     // #1a1a1f
+                bg_input_hover: Color32::from_rgb(36, 36, 43),
+                seg_neutral: Color32::from_rgb(44, 44, 52),
+                text_primary: Color32::from_rgb(244, 244, 246),
+                text_secondary: Color32::from_rgb(154, 154, 164),
+                text_tertiary: Color32::from_rgb(104, 104, 114),
+                accent: Color32::from_rgb(236, 236, 240),    // Crisp monochrome white
+                accent_fg: Color32::from_rgb(12, 12, 15),    // High-contrast ink on white
+                accent_hover: Color32::from_rgb(255, 255, 255),
+                accent_press: Color32::from_rgb(208, 208, 216),
+                accent_disabled: Color32::from_rgb(56, 56, 64),
+                ribbon: None,
+            },
             UiTheme::ViceSunset => ThemePalette {
                 bg_app: Color32::from_rgb(13, 11, 20),       // #0d0b14
                 bg_card: Color32::from_rgb(21, 18, 33),      // #151221
@@ -119,6 +144,7 @@ impl UiTheme {
                 text_secondary: Color32::from_rgb(162, 154, 182),
                 text_tertiary: Color32::from_rgb(112, 103, 132),
                 accent: Color32::from_rgb(244, 63, 133),     // #f43f85 Vice Rose
+                accent_fg: Color32::WHITE,
                 accent_hover: Color32::from_rgb(255, 88, 152),
                 accent_press: Color32::from_rgb(219, 46, 114),
                 accent_disabled: Color32::from_rgb(76, 34, 58),
@@ -138,6 +164,7 @@ impl UiTheme {
                 text_secondary: Color32::from_rgb(148, 156, 172),
                 text_tertiary: Color32::from_rgb(98, 105, 120),
                 accent: Color32::from_rgb(59, 130, 246),     // #3b82f6
+                accent_fg: Color32::WHITE,
                 accent_hover: Color32::from_rgb(76, 144, 252),
                 accent_press: Color32::from_rgb(45, 112, 224),
                 accent_disabled: Color32::from_rgb(32, 46, 72),
@@ -153,14 +180,11 @@ impl UiTheme {
                 text_secondary: Color32::from_rgb(146, 166, 178),
                 text_tertiary: Color32::from_rgb(96, 114, 126),
                 accent: Color32::from_rgb(14, 178, 196),
+                accent_fg: Color32::WHITE,
                 accent_hover: Color32::from_rgb(34, 198, 216),
                 accent_press: Color32::from_rgb(10, 152, 168),
                 accent_disabled: Color32::from_rgb(24, 58, 66),
-                ribbon: Some((
-                    Color32::from_rgb(14, 165, 233),
-                    Color32::from_rgb(20, 184, 166),
-                    Color32::from_rgb(244, 114, 182),
-                )),
+                ribbon: None,
             },
             UiTheme::Graphite => ThemePalette {
                 bg_app: Color32::from_rgb(12, 12, 14),
@@ -172,6 +196,7 @@ impl UiTheme {
                 text_secondary: Color32::from_rgb(156, 156, 166),
                 text_tertiary: Color32::from_rgb(106, 106, 116),
                 accent: Color32::from_rgb(245, 158, 11),
+                accent_fg: Color32::from_rgb(14, 14, 16),
                 accent_hover: Color32::from_rgb(251, 176, 36),
                 accent_press: Color32::from_rgb(217, 136, 6),
                 accent_disabled: Color32::from_rgb(72, 54, 24),
