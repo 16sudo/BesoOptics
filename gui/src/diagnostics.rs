@@ -364,7 +364,11 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
             if p.extension().and_then(|s| s.to_str()) == Some("dgtex") {
                 active_dgtex_count += 1;
                 let ok = fs::read(&p)
-                    .map(|b| b.len() >= 512 && &b[..5] == b"DGTEX")
+                    .map(|b| {
+                        b.len() >= 512
+                            && &b[..4] == b"DGTX"
+                            && u32::from_le_bytes([b[4], b[5], b[6], b[7]]) == 2
+                    })
                     .unwrap_or(false);
                 if !ok {
                     bad_dgtex_count += 1;
@@ -717,13 +721,30 @@ mod tests {
         fs::write(tmp.join("plugins").join("vise-textures.asi"), b"stub").unwrap();
         fs::write(tmp.join("menyooStuff").join("plugins").join("CustomOpticsLive.dll"), b"stub").unwrap();
         fs::write(tmp.join("mods").join("textures").join("custom-optics").join("broken.dgtex"), b"BAD").unwrap();
+        let mut valid_dgtex = vec![0u8; 512];
+        valid_dgtex[..4].copy_from_slice(b"DGTX");
+        valid_dgtex[4..8].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(
+            tmp.join("mods").join("textures").join("custom-optics").join("good.dgtex"),
+            &valid_dgtex,
+        )
+        .unwrap();
 
         let rep = run_diagnostics(&tmp, None);
+        assert_eq!(rep.active_dgtex_count, 2);
         assert!(rep.has_issues());
         assert!(rep.has_auto_fixes());
         assert!(rep.items.iter().any(|i| i.fix == Some(QuickFix::EnableXinputProxy)));
         assert!(rep.items.iter().any(|i| i.fix == Some(QuickFix::CleanStaleLivePlugin)));
-        assert!(rep.items.iter().any(|i| i.title.contains("Corrupted .dgtex")));
+        assert!(rep
+            .items
+            .iter()
+            .any(|i| i.title.contains("Corrupted .dgtex") && i.detail.starts_with("1 installed")));
+
+        fs::remove_file(tmp.join("mods").join("textures").join("custom-optics").join("broken.dgtex")).unwrap();
+        let rep_clean = run_diagnostics(&tmp, None);
+        assert_eq!(rep_clean.active_dgtex_count, 1);
+        assert!(!rep_clean.items.iter().any(|i| i.title.contains("Corrupted .dgtex")));
 
         fix_enable_xinput(&tmp).unwrap();
         fix_clean_stale_live_plugins(&tmp).unwrap();
