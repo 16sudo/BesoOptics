@@ -6,13 +6,13 @@ The archive is self-contained. Keep `BesoOptics.exe` next to the `presets` folde
 
 ## Requirements
 
-- A GTA VI PC runner (VODKA, Darner, Tequila, Victory, LARP, etc.)
+- A GTA VI PC runner (VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, CNF, etc.)
 - [VISE](https://github.com/letilav0/VISE) (`plugins\vise-textures.asi` + `plugins\vise-vfs.asi`) — **or just click `You Do It` inside BesoOptics to auto-install it with SHA-256 verification.**
 
 ## Quick start
 
 1. Extract the entire zip into its own folder.
-2. Double-click `BesoOptics.exe`. The app finds your VODKA, Darner, Tequila, Victory, or LARP folder automatically, or click **Browse**.
+2. Double-click `BesoOptics.exe`. The app finds your VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, or CNF folder automatically, or click **Browse**.
 3. If the Game Folder card shows a warning (missing VISE or disabled `xinput1_4.dll.off`), click **`You Do It`** right next to it.
 4. For holo and red-dot sights:
    - Pick a built-in shape or drag a PNG onto the window.
@@ -41,7 +41,7 @@ Click the gear icon in the top-right of `BesoOptics.exe` (or **Help** on the Gam
 
 - **Reticle didn't change in-game**: click **`You Do It`** next to the VISE warning so `xinput1_4.dll`, `vise_core.dll`, `vise-textures.asi`, and `vise-vfs.asi` are installed, then restart GTA VI.
 - **Shape changed but color or size is still vanilla**: click **`You Do It`** on the `.zmt` warning to auto-find your vanilla `weapon_surface_presets.zmt` across detected ports, or click **Browse** to pick it once (cached globally in `%LOCALAPPDATA%\BesoOptics`).
-- **Offline or GitHub blocked when clicking `You Do It`**: BesoOptics automatically falls back to cloning VISE locally from any other healthy detected port on your PC (e.g. VODKA → Darner). If no other port has VISE, click **Manual VISE DL** in Settings → Troubleshooting.
+- **Offline or GitHub blocked when clicking `You Do It`**: BesoOptics automatically falls back to cloning VISE locally from any other healthy detected port on your PC (e.g. VODKA Continued → Darner). If no other port has VISE, click **Manual VISE DL** in Settings → Troubleshooting.
 - **Game won't boot after installing VISE**: open Settings → Troubleshooting and click **`Rollback xinput`** to restore your saved `xinput1_4.dll.pre-vise.bak`, or add a Windows Security exclusion for your runner folder.
 - **Running Darner + Kerosene / other mods**: `You Do It` preserves your existing `ViceHook.dll`, `vise.ini`, and Kerosene files automatically. Close GTA VI before clicking `You Do It` so files aren't locked.
 - **Custom PNG is clipped at the edges**: turn on **Guides** and keep the drawing inside the center box. Use **Size Inside Sight** (1.5x to 2.5x) to enlarge it inside the lens.

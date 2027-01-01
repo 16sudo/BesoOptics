@@ -1,5 +1,5 @@
 //! Built-in Troubleshooting, Health Diagnostics & 1-Click "You Do It" Auto-Fixer
-//! for GTA VI runners (VODKA, Darner, Tequila, Victory, LARP, VISE).
+//! for GTA VI runners (VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, CNF, VISE).
 //!
 //! Runs read-only checks on the active runner folder and provides safe 1-click fixes:
 //! - 1-click VISE auto-installer (GitHub `letilav0/VISE` with SHA-256 verification + offline local-port clone fallback)
@@ -224,7 +224,7 @@ pub fn run_diagnostics(runner: &Path, wsp_path: Option<&Path>) -> DiagnosticRepo
     if !runner.is_dir() {
         items.push(DiagnosticItem {
             title: "Game Folder".into(),
-            detail: "Runner folder does not exist — click Browse to select VODKA, Darner, or Tequila.".into(),
+            detail: "Runner folder does not exist — click Browse to select VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, or CNF.".into(),
             severity: CheckSeverity::Error,
             fix: None,
         });

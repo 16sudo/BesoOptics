@@ -273,7 +273,7 @@ pub fn pick_zmt_file() -> Option<PathBuf> {
 }
 
 pub fn pick_runner_folder() -> Option<PathBuf> {
-    let title = to_wide_nul("Select your GTA VI Runner Folder (e.g. VODKA, Victory, larp, darner)");
+    let title = to_wide_nul("Select your GTA VI Runner Folder (VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Pengvin, CNF)");
     let mut display = vec![0u16; 260];
     let mut bi = BrowseInfoW {
         hwnd_owner: ptr::null_mut(),

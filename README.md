@@ -14,14 +14,14 @@ Grab `BesoOptics-v2.5.0.zip` from the [Releases](../../releases) page (or [beso.
 
 ## Requirements
 
-- A GTA VI PC runner (VODKA, Darner, Tequila, Victory, LARP, etc.)
+- A GTA VI PC runner (VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, CNF, etc.)
 - [VISE](https://github.com/letilav0/VISE) (`plugins\vise-textures.asi` + `plugins\vise-vfs.asi`) — **or click `You Do It` inside BesoOptics to auto-install VISE with SHA-256 verification and automatic offline fallback.**
 - A legal copy of GTA VI 
 
 ## Install
 
 1. Extract the zip anywhere.
-2. Run `BesoOptics.exe`. It looks for your VODKA, Darner, Tequila, Victory, or LARP folder automatically; click **Browse** if it misses.
+2. Run `BesoOptics.exe`. It looks for your VODKA Continued, Darner, Tequila, Victory, LARP, Suspect, Coroq, Kelvaroq, Pengvin, or CNF folder automatically; click **Browse** if it misses.
 3. If VISE isn't installed in the selected port yet, click **`You Do It`** right next to the orange warning (or **`Fix All (You Do It)`** in Settings → Troubleshooting).
 4. Pick a reticle, build one in **Sandbox**, or drop a PNG onto the window.
 5. The first time you change color or size, click **`You Do It`** to auto-find your vanilla `weapon_surface_presets.zmt` across detected ports (or **Browse** once). It keeps a `.vanilla` backup next to it.
@@ -46,7 +46,7 @@ Open **Settings (gear icon) → Troubleshooting & Health Check** inside `BesoOpt
 | Issue | Fix / Fallback |
 | --- | --- |
 | Missing VISE / reticles not showing | Click **`You Do It`** on the Game Folder card or **`Fix All (You Do It)`** in Settings, then restart GTA VI. |
-| Offline / GitHub unreachable during `You Do It` | Automatically clones VISE from any other healthy local port (e.g. VODKA → Darner). If none exist, click **Manual VISE DL**. |
+| Offline / GitHub unreachable during `You Do It` | Automatically clones VISE from any other healthy local port (e.g. VODKA Continued → Darner). If none exist, click **Manual VISE DL**. |
 | Game won't boot after VISE install | Click **`Rollback xinput`** in Settings → Troubleshooting to restore `xinput1_4.dll.pre-vise.bak`, or exclude the runner folder in Windows Security. |
 | Color / size not changing | Click **`You Do It`** next to the `.zmt` warning to scan all detected ports, or **Browse** once for vanilla `weapon_surface_presets.zmt`. |
 | File locked error | Close `vodka.exe` / `darner.exe` / `tequila.exe` first, then retry `You Do It`. |

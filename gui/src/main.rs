@@ -2688,7 +2688,7 @@ impl BesoOpticsApp {
                     ),
                     (
                         "Offline or GitHub blocked during You Do It",
-                        "BesoOptics automatically clones VISE from any other healthy port (e.g. VODKA -> Darner). If none exist, use 'Manual VISE DL' to grab the zip.",
+                        "BesoOptics automatically clones VISE from any other healthy port (e.g. VODKA Continued -> Darner). If none exist, use 'Manual VISE DL' to grab the zip.",
                     ),
                     (
                         "Game won't boot after installing VISE",
@@ -3377,18 +3377,27 @@ fn detect_all_runners() -> Vec<DetectedPort> {
     let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let base = PathBuf::from(local);
-        candidates.push(("VODKA", base.join("VODKA")));
-        candidates.push(("VODKA", base.join(r"Programs\VODKA")));
+        candidates.push(("VODKA Continued", base.join("VODKA")));
+        candidates.push(("VODKA Continued", base.join(r"Programs\VODKA")));
+        candidates.push(("VODKA Continued", base.join("VODKA Continued")));
+        candidates.push(("VODKA Continued", base.join("vodka-continued")));
+        candidates.push(("VODKA RDNA", base.join("vodka-rdna")));
         candidates.push(("Tequila", base.join("Tequila")));
         candidates.push(("Victory", base.join("Victory")));
         candidates.push(("LARP", base.join("larp")));
         candidates.push(("Darner", base.join("darner")));
+        candidates.push(("Suspect", base.join("Suspect")));
+        candidates.push(("Coroq", base.join("Coroq")));
+        candidates.push(("Kelvaroq", base.join("Kelvaroq")));
+        candidates.push(("Pengvin", base.join("Pengvin")));
+        candidates.push(("CNF", base.join("CNF")));
     }
     for drive in ["C", "D", "E", "A", "B"] {
         for (label, sub) in [
             ("Tequila", "Games\\Tequila"),
             ("Tequila", "Tequila"),
-            ("VODKA", "Games\\VODKA"),
+            ("VODKA Continued", "Games\\VODKA"),
+            ("VODKA Continued", "Games\\VODKA Continued"),
             ("Victory", "Games\\Victory"),
         ] {
             candidates.push((label, PathBuf::from(format!("{drive}:\\{sub}"))));
