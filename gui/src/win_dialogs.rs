@@ -131,6 +131,7 @@ pub fn save_dgtex_file(default_name: &str) -> Option<PathBuf> {
     )
 }
 
+#[allow(dead_code)]
 pub fn save_png_file(default_name: &str) -> Option<PathBuf> {
     save_file_with_filter(
         "PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0",
@@ -140,6 +141,7 @@ pub fn save_png_file(default_name: &str) -> Option<PathBuf> {
     )
 }
 
+#[allow(dead_code)]
 pub fn save_beso_preset(default_name: &str) -> Option<PathBuf> {
     save_file_with_filter(
         "BesoOptics Sandbox Preset (*.beso)\0*.beso\0All Files (*.*)\0*.*\0\0",
@@ -149,6 +151,7 @@ pub fn save_beso_preset(default_name: &str) -> Option<PathBuf> {
     )
 }
 
+#[allow(dead_code)]
 pub fn pick_beso_preset() -> Option<PathBuf> {
     let filter: Vec<u16> = "BesoOptics Sandbox Preset (*.beso)\0*.beso\0All Files (*.*)\0*.*\0\0"
         .encode_utf16()

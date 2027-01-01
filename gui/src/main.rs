@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(warnings)]
 
+mod catalog;
 mod dgtex;
 mod diagnostics;
 mod gl_viewport;
@@ -28,6 +29,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use image::{imageops::FilterType, RgbaImage};
 
+use catalog::{build_catalog, CatalogCategory, CatalogItem};
 use diagnostics::{
     fix_clean_stale_live_plugins, fix_enable_xinput, install_vise_to_runners, open_folder_in_explorer,
     rollback_vise_xinput, run_diagnostics, CheckSeverity, DiagnosticReport, QuickFix, VISE_RELEASES_URL,
@@ -86,6 +88,30 @@ enum ActiveTab {
     Holo,
     Scope,
     Sandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavPage {
+    Crosshairs,
+    Designer,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseSubTab {
+    Featured,
+    Saved,
+    Scopes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesignerSubTab {
+    Lines,
+    CenterDot,
+    Rings,
+    DrawPad,
+    CustomPng,
+    OpticFit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +174,9 @@ impl Default for AppSettings {
 struct BesoOpticsApp {
     logo_tex: egui::TextureHandle,
     tab: ActiveTab,
-    settings_open: bool,
-    library_open: bool,
+    nav_page: NavPage,
+    browse_tab: BrowseSubTab,
+    designer_tab: DesignerSubTab,
     settings: AppSettings,
     optic_model: OpticModel,
     scope_mag: ScopeMagnification,
@@ -192,9 +219,14 @@ struct BesoOpticsApp {
     sandbox_history: CanvasHistory,
     sandbox_pad: PadInteractState,
     sandbox_import_code: String,
-    sandbox_draw_open: bool,
 
-    // Crosshair Library state
+    // Crosshair Gallery + Saved Library state
+    catalog_items: Vec<CatalogItem>,
+    catalog_thumbs: HashMap<String, egui::TextureHandle>,
+    catalog_cat: CatalogCategory,
+    catalog_search: String,
+    selected_catalog_id: Option<String>,
+    show_code_import_bar: bool,
     library_dir: PathBuf,
     library_entries: Vec<LibraryEntry>,
     library_thumbs: HashMap<String, egui::TextureHandle>,
@@ -235,6 +267,12 @@ impl BesoOpticsApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let presets_dir = locate_presets_dir();
+        let catalog_items = build_catalog();
+        let initial_sandbox_cfg = catalog_items
+            .first()
+            .map(|c| c.cfg.clone())
+            .unwrap_or_else(|| SandboxConfig::from_template(SandboxTemplate::ProCross));
+        let initial_catalog_id = catalog_items.first().map(|c| c.id.to_string());
         let lib_dir = library_dir();
         let library_entries = load_library_entries(&lib_dir);
         let diag_report = run_diagnostics(Path::new(&runner), wsp_source_path.as_deref());
@@ -242,9 +280,10 @@ impl BesoOpticsApp {
 
         Self {
             logo_tex,
-            tab: ActiveTab::Holo,
-            settings_open: false,
-            library_open: false,
+            tab: ActiveTab::Sandbox,
+            nav_page: NavPage::Crosshairs,
+            browse_tab: BrowseSubTab::Featured,
+            designer_tab: DesignerSubTab::Lines,
             settings,
             optic_model: OpticModel::StiffTipDot,
             scope_mag: ScopeMagnification::Sniper8x,
@@ -280,7 +319,7 @@ impl BesoOpticsApp {
             holo_preview_tex: None,
             wsp_source_path,
 
-            sandbox_cfg: SandboxConfig::from_template(SandboxTemplate::ProCross),
+            sandbox_cfg: initial_sandbox_cfg,
             sandbox_tpl: SandboxTemplate::ProCross,
             sandbox_target: SandboxTarget::RedDots,
             sandbox_preview_kind: SandboxPreviewOptic::Holo,
@@ -290,8 +329,13 @@ impl BesoOpticsApp {
             sandbox_history: CanvasHistory::default(),
             sandbox_pad: PadInteractState::default(),
             sandbox_import_code: String::new(),
-            sandbox_draw_open: true,
 
+            catalog_items,
+            catalog_thumbs: HashMap::new(),
+            catalog_cat: CatalogCategory::All,
+            catalog_search: String::new(),
+            selected_catalog_id: initial_catalog_id,
+            show_code_import_bar: false,
             library_dir: lib_dir,
             library_entries,
             library_thumbs: HashMap::new(),
@@ -931,59 +975,39 @@ impl BesoOpticsApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new("BesoOptics").size(14.5).strong().color(tp.text_primary));
-                        ui.label(RichText::new(format!("GTA VI · v{CURRENT_VERSION}")).monospace().size(9.5).color(tp.text_tertiary));
+                        ui.label(RichText::new(format!("GTA VI · v{CURRENT_VERSION}")).size(10.5).color(tp.text_tertiary));
                     });
                 });
 
                 ui.add_space(16.0);
-                ui.label(RichText::new("STUDIO").monospace().size(9.5).color(tp.text_tertiary));
+                ui.label(RichText::new("Browse").size(11.0).color(tp.text_tertiary));
                 ui.add_space(4.0);
 
                 if nav_rail_item(
                     ui,
-                    "nav_holo",
-                    tr("Red Dots & Holos"),
-                    !self.settings_open && !self.library_open && self.tab == ActiveTab::Holo,
+                    "nav_crosshairs",
+                    tr("Crosshairs"),
+                    self.nav_page == NavPage::Crosshairs,
                     None,
                 ) {
-                    self.tab = ActiveTab::Holo;
-                    self.settings_open = false;
-                    self.library_open = false;
+                    self.nav_page = NavPage::Crosshairs;
                 }
-                ui.add_space(2.0);
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("Create").size(11.0).color(tp.text_tertiary));
+                ui.add_space(4.0);
+
                 if nav_rail_item(
                     ui,
-                    "nav_scope",
-                    tr("Sniper & Scopes"),
-                    !self.settings_open && !self.library_open && self.tab == ActiveTab::Scope,
+                    "nav_designer",
+                    tr("Designer"),
+                    self.nav_page == NavPage::Designer,
                     None,
                 ) {
-                    self.tab = ActiveTab::Scope;
-                    self.settings_open = false;
-                    self.library_open = false;
-                }
-                ui.add_space(2.0);
-                if nav_rail_item(
-                    ui,
-                    "nav_sandbox",
-                    tr("Crosshair Sandbox"),
-                    !self.settings_open && !self.library_open && self.tab == ActiveTab::Sandbox,
-                    None,
-                ) {
-                    self.tab = ActiveTab::Sandbox;
-                    self.settings_open = false;
-                    self.library_open = false;
-                }
-                ui.add_space(2.0);
-                if nav_rail_item(
-                    ui,
-                    "nav_library",
-                    tr("Crosshair Library"),
-                    !self.settings_open && self.library_open,
-                    None,
-                ) {
-                    self.library_open = true;
-                    self.settings_open = false;
+                    self.nav_page = NavPage::Designer;
+                    if self.tab == ActiveTab::Scope && self.designer_tab != DesignerSubTab::CustomPng {
+                        self.tab = ActiveTab::Sandbox;
+                    }
                 }
 
                 // Bottom section: Settings, Update pill, Active Port pill
@@ -993,10 +1017,17 @@ impl BesoOpticsApp {
                     } else {
                         Some(STATUS_OK)
                     };
-                    if nav_rail_item(ui, "nav_settings", tr("Settings & Help"), self.settings_open, diag_dot) {
-                        self.settings_open = !self.settings_open;
-                        if self.settings_open {
-                            self.library_open = false;
+                    if nav_rail_item(
+                        ui,
+                        "nav_settings",
+                        tr("Settings & Help"),
+                        self.nav_page == NavPage::Settings,
+                        diag_dot,
+                    ) {
+                        if self.nav_page == NavPage::Settings {
+                            self.nav_page = NavPage::Crosshairs;
+                        } else {
+                            self.nav_page = NavPage::Settings;
                             self.refresh_diagnostics();
                         }
                     }
@@ -1034,12 +1065,11 @@ impl BesoOpticsApp {
                         Pos2::new(pr.left() + 10.0, pr.center().y + 7.5),
                         egui::Align2::LEFT_CENTER,
                         &port_sub,
-                        FontId::monospace(9.5),
+                        FontId::proportional(10.5),
                         tp.text_tertiary,
                     );
                     if presp.on_hover_text("Open Settings & Troubleshooting").clicked() {
-                        self.settings_open = true;
-                        self.library_open = false;
+                        self.nav_page = NavPage::Settings;
                         self.refresh_diagnostics();
                     }
 
@@ -1431,50 +1461,416 @@ impl BesoOpticsApp {
         self.set_toast(STATUS_OK, format!("Loaded \"{}\" into 3D viewport.", entry.name), false);
     }
 
-    fn draw_library_inspector(&mut self, ui: &mut egui::Ui) {
+    fn draw_preview_sidebar(&mut self, ui: &mut egui::Ui) {
         let tp = pal();
-        let active_hint = self.default_library_save_name();
+        egui::ScrollArea::vertical()
+            .id_salt("right_preview_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.draw_left_column(ui);
+                ui.add_space(10.0);
 
-        let mut trigger_save_cur = false;
+                // Compact Install Target selector right under the 3D preview
+                surface_card(ui, tr("Apply To"), None, |ui| {
+                    if self.tab == ActiveTab::Sandbox {
+                        if segmented_control(
+                            ui,
+                            "prev_sb_target",
+                            &mut self.sandbox_target,
+                            &[
+                                (SandboxTarget::RedDots, "Red Dots"),
+                                (SandboxTarget::Scopes, "Scopes"),
+                                (SandboxTarget::Both, "Both"),
+                            ],
+                            24.0,
+                            false,
+                        ) {
+                            match self.sandbox_target {
+                                SandboxTarget::RedDots => self.sandbox_preview_kind = SandboxPreviewOptic::Holo,
+                                SandboxTarget::Scopes => self.sandbox_preview_kind = SandboxPreviewOptic::Scope,
+                                SandboxTarget::Both => {}
+                            }
+                        }
+                    } else if self.tab == ActiveTab::Holo {
+                        let mut pick_custom = self.holo_install_mode != HoloInstallMode::AllSights;
+                        if segmented_control(
+                            ui,
+                            "prev_holo_target",
+                            &mut pick_custom,
+                            &[(false, tr("All Red Dots")), (true, tr("Choose Sights"))],
+                            24.0,
+                            false,
+                        ) {
+                            self.holo_install_mode = if pick_custom {
+                                HoloInstallMode::PickSights
+                            } else {
+                                HoloInstallMode::AllSights
+                            };
+                        }
+                        self.sync_holo_install_flags();
+                    } else {
+                        ui.label(
+                            RichText::new("Applies to all magnified scopes (Sniper, Marksman, ACOG & LPVO).")
+                                .size(10.5)
+                                .color(tp.text_tertiary),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 6.0) * 0.5;
+                        if self.nav_page == NavPage::Crosshairs {
+                            if secondary_button(ui, "prev_open_des", "Customize", true, Vec2::new(w, 26.0)) {
+                                self.nav_page = NavPage::Designer;
+                                if self.tab == ActiveTab::Holo && self.holo_cfg.style == HoloStyle::CustomPng {
+                                    self.designer_tab = DesignerSubTab::CustomPng;
+                                } else if self.tab == ActiveTab::Scope {
+                                    self.tab = ActiveTab::Sandbox;
+                                    self.designer_tab = DesignerSubTab::Lines;
+                                }
+                            }
+                        } else if secondary_button(ui, "prev_back_gal", tr("Crosshairs"), true, Vec2::new(w, 26.0)) {
+                            self.nav_page = NavPage::Crosshairs;
+                        }
+                        if secondary_button(ui, "prev_save_btn", tr("Saved"), true, Vec2::new(w, 26.0)) {
+                            let ctx = ui.ctx().clone();
+                            self.save_current_to_library(&ctx);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_crosshairs_page(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+
+        // Top underline tab bar: Featured | Saved (N) | Scopes   ...   [Code] [Import PNG]
+        let saved_label = format!("{} ({})", tr("Saved"), self.library_entries.len());
         let mut trigger_import_png = false;
 
-        surface_card(ui, tr("Save to Library"), None, |ui| {
-            ui.label(
-                RichText::new(format!("Currently in 3D viewport: {active_hint}"))
-                    .size(10.5)
-                    .color(tp.text_tertiary),
-            );
-            ui.add_space(4.0);
-            let edit = egui::TextEdit::singleline(&mut self.library_name_input)
-                .desired_width(ui.available_width())
-                .hint_text(format!("Name (default: {active_hint})"));
-            ui.add(edit);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if primary_button(ui, "lib_save_cur", tr("Save to Library"), true, Vec2::new(152.0, 28.0)) {
-                    trigger_save_cur = true;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if underline_tab(ui, "btab_feat", tr("Featured"), self.browse_tab == BrowseSubTab::Featured) {
+                self.browse_tab = BrowseSubTab::Featured;
+                if self.tab == ActiveTab::Scope {
+                    self.tab = ActiveTab::Sandbox;
                 }
-                if secondary_button(ui, "lib_import_png", tr("Import Image"), true, Vec2::new(122.0, 28.0)) {
+            }
+            if underline_tab(ui, "btab_saved", &saved_label, self.browse_tab == BrowseSubTab::Saved) {
+                self.browse_tab = BrowseSubTab::Saved;
+            }
+            if underline_tab(ui, "btab_scopes", tr("Scopes"), self.browse_tab == BrowseSubTab::Scopes) {
+                self.browse_tab = BrowseSubTab::Scopes;
+                self.tab = ActiveTab::Scope;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "top_imp_png", tr("Import Image"), true, Vec2::new(108.0, 26.0)) {
                     trigger_import_png = true;
+                }
+                if secondary_button(ui, "top_imp_code", "Share Code", true, Vec2::new(88.0, 26.0)) {
+                    self.show_code_import_bar = !self.show_code_import_bar;
                 }
             });
         });
+        hairline_sep(ui);
 
-        if trigger_save_cur {
-            let ctx = ui.ctx().clone();
-            self.save_current_to_library(&ctx);
-        }
         if trigger_import_png {
             #[cfg(windows)]
             if let Some(p) = win_dialogs::pick_png_file() {
                 let ctx = ui.ctx().clone();
                 self.import_png_to_library(&ctx, p);
+                self.browse_tab = BrowseSubTab::Saved;
             }
         }
 
-        ui.add_space(8.0);
+        if self.show_code_import_bar {
+            egui::Frame::NONE
+                .fill(tp.bg_card)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit = egui::TextEdit::singleline(&mut self.sandbox_import_code)
+                            .desired_width((ui.available_width() - 160.0).max(120.0))
+                            .hint_text("Paste BESO1-... share code");
+                        ui.add(edit);
+                        if primary_button(ui, "bar_imp_go", "Load Code", true, Vec2::new(78.0, 24.0)) {
+                            match SandboxConfig::decode_share_code(&self.sandbox_import_code) {
+                                Ok(cfg) => {
+                                    self.sandbox_history.push(&self.sandbox_cfg.canvas);
+                                    self.sandbox_cfg = cfg;
+                                    self.tab = ActiveTab::Sandbox;
+                                    self.sandbox_import_code.clear();
+                                    self.show_code_import_bar = false;
+                                    self.set_toast(STATUS_OK, "Loaded crosshair share code.", false);
+                                }
+                                Err(e) => self.set_toast(STATUS_ERR, e, false),
+                            }
+                        }
+                        if secondary_button(ui, "bar_copy_go", "Copy Mine", true, Vec2::new(72.0, 24.0)) {
+                            let code = self.sandbox_cfg.encode_share_code();
+                            ui.ctx().copy_text(code);
+                            self.set_toast(STATUS_OK, "Copied BESO1 share code.", false);
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
 
-        // Lazily load any missing thumbnails from disk
+        match self.browse_tab {
+            BrowseSubTab::Featured => self.draw_featured_grid(ui),
+            BrowseSubTab::Saved => self.draw_saved_grid(ui),
+            BrowseSubTab::Scopes => self.draw_scope_inspector(ui),
+        }
+    }
+
+    fn draw_featured_grid(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+
+        // Category pills + Search bar
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for cat in CatalogCategory::ALL {
+                let active = self.catalog_cat == cat;
+                let g = ui.painter().layout_no_wrap(cat.label().into(), FontId::proportional(11.5), Color32::WHITE);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 26.0), Sense::click());
+                let fill = if active {
+                    tp.accent
+                } else if resp.hovered() {
+                    tp.bg_input_hover
+                } else {
+                    tp.bg_card
+                };
+                ui.painter().rect_filled(r, CornerRadius::same(7), fill);
+                if !active {
+                    ui.painter().rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
+                }
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    cat.label(),
+                    FontId::proportional(11.5),
+                    if active { tp.accent_fg } else { tp.text_secondary },
+                );
+                if resp.clicked() {
+                    self.catalog_cat = cat;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.catalog_search)
+                        .desired_width(146.0)
+                        .hint_text("Search crosshairs…"),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Lazily render 96x96 thumbnails for catalog items
+        let ctx = ui.ctx().clone();
+        for item in &self.catalog_items {
+            if !self.catalog_thumbs.contains_key(item.id) {
+                let rgba = render_sandbox_scope_rgba(&item.cfg, 96, false);
+                let ci = egui::ColorImage::from_rgba_unmultiplied([96, 96], rgba.as_raw());
+                let tex = ctx.load_texture(format!("cat_thumb_{}", item.id), ci, egui::TextureOptions::LINEAR);
+                self.catalog_thumbs.insert(item.id.to_string(), tex);
+            }
+        }
+
+        let q = self.catalog_search.trim().to_ascii_lowercase();
+        let visible_indices: Vec<usize> = self
+            .catalog_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                (self.catalog_cat == CatalogCategory::All || item.category == self.catalog_cat)
+                    && (q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let avail_w = ui.available_width().max(320.0);
+        let cols = ((avail_w / 142.0).floor() as usize).clamp(2, 5);
+        let gap = 10.0_f32;
+        let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let tile_h = 114.0_f32;
+
+        let mut picked_idx: Option<usize> = None;
+        let mut bookmark_idx: Option<usize> = None;
+
+        for row in visible_indices.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &idx in row {
+                    let item = &self.catalog_items[idx];
+                    let is_selected = self.selected_catalog_id.as_deref() == Some(item.id) && self.tab == ActiveTab::Sandbox;
+                    let is_saved = self.library_entries.iter().any(|e| e.name.eq_ignore_ascii_case(item.name));
+
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                    let bm_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, rect.top() + 6.0), Vec2::splat(22.0));
+                    let bm_resp = ui.interact(bm_rect, Id::new(format!("cat_bm_{}", item.id)), Sense::click());
+
+                    let p = ui.painter();
+                    let bg = if resp.hovered() && !bm_resp.hovered() {
+                        tp.bg_input_hover
+                    } else {
+                        tp.bg_card
+                    };
+                    p.rect_filled(rect, CornerRadius::same(10), bg);
+                    let stroke = if is_selected {
+                        Stroke::new(1.5_f32, tp.accent)
+                    } else {
+                        Stroke::new(1.0_f32, HAIRLINE)
+                    };
+                    p.rect_stroke(rect, CornerRadius::same(10), stroke, StrokeKind::Inside);
+
+                    // Centered reticle thumbnail
+                    if let Some(tex) = self.catalog_thumbs.get(item.id) {
+                        let img_r = Rect::from_center_size(Pos2::new(rect.center().x, rect.center().y - 8.0), Vec2::splat(68.0));
+                        p.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+
+                    // Bottom name label
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 13.0),
+                        egui::Align2::CENTER_CENTER,
+                        item.name,
+                        FontId::proportional(11.0),
+                        if is_selected { tp.text_primary } else { tp.text_secondary },
+                    );
+
+                    // Top-right bookmark star button
+                    let bm_bg = if bm_resp.hovered() {
+                        tp.bg_input
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    p.rect_filled(bm_rect, CornerRadius::same(5), bm_bg);
+                    p.text(
+                        bm_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if is_saved { "★" } else { "☆" },
+                        FontId::proportional(13.0),
+                        if is_saved { tp.accent } else { tp.text_tertiary },
+                    );
+
+                    if bm_resp.clicked() {
+                        bookmark_idx = Some(idx);
+                    } else if resp.clicked() {
+                        picked_idx = Some(idx);
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        if let Some(idx) = picked_idx {
+            let item = &self.catalog_items[idx];
+            self.sandbox_cfg = item.cfg.clone();
+            self.selected_catalog_id = Some(item.id.to_string());
+            self.library_name_input = item.name.to_string();
+            self.tab = ActiveTab::Sandbox;
+            self.last_rendered_sandbox = None;
+        }
+        if let Some(idx) = bookmark_idx {
+            let item = self.catalog_items[idx].clone();
+            if let Some(existing_id) = self
+                .library_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(item.name))
+                .map(|e| e.id.clone())
+            {
+                if delete_library_entry(&self.library_dir, &existing_id).is_ok() {
+                    self.library_entries.retain(|e| e.id != existing_id);
+                    self.library_thumbs.remove(&existing_id);
+                    self.set_toast(tp.accent, format!("Removed \"{}\" from Saved.", item.name), false);
+                }
+            } else {
+                let thumb = render_sandbox_scope_rgba(&item.cfg, 128, false);
+                let payload = LibraryPayload::Sandbox { cfg: item.cfg };
+                match save_library_entry(&self.library_dir, item.name, &payload, None, &thumb) {
+                    Ok(entry) => {
+                        let id = entry.id.clone();
+                        self.library_entries.insert(0, entry);
+                        let small = image::imageops::resize(&thumb, 96, 96, FilterType::Triangle);
+                        let ci = egui::ColorImage::from_rgba_unmultiplied([96, 96], small.as_raw());
+                        let tex = ui
+                            .ctx()
+                            .load_texture(format!("lib_thumb_{id}"), ci, egui::TextureOptions::LINEAR);
+                        self.library_thumbs.insert(id, tex);
+                        self.set_toast(STATUS_OK, format!("Saved \"{}\" to Saved tab.", item.name), false);
+                    }
+                    Err(e) => self.set_toast(STATUS_ERR, e, false),
+                }
+            }
+        }
+    }
+
+    fn draw_saved_grid(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+
+        // Top action row: compact filter pills on left, Save Current & Folder cleanly on right
+        let mut trigger_save_cur = false;
+        let mut open_lib_folder = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (flt, label) in [
+                (LibraryFilter::All, "All"),
+                (LibraryFilter::Holo, "PNG / Dots"),
+                (LibraryFilter::Scope, "Scopes"),
+                (LibraryFilter::Sandbox, "Designer"),
+            ] {
+                let active = self.library_filter == flt;
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(label.into(), FontId::proportional(11.5), Color32::WHITE);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 18.0, 26.0), Sense::click());
+                let fill = if active {
+                    tp.accent
+                } else if resp.hovered() {
+                    tp.bg_input_hover
+                } else {
+                    tp.bg_card
+                };
+                ui.painter().rect_filled(r, CornerRadius::same(7), fill);
+                if !active {
+                    ui.painter()
+                        .rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
+                }
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(11.5),
+                    if active { tp.accent_fg } else { tp.text_secondary },
+                );
+                if resp.clicked() {
+                    self.library_filter = flt;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "saved_open_dir", "Folder", true, Vec2::new(62.0, 26.0)) {
+                    open_lib_folder = true;
+                }
+                if primary_button(ui, "saved_save_cur", "+ Save Current", true, Vec2::new(112.0, 26.0)) {
+                    trigger_save_cur = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if trigger_save_cur {
+            let ctx = ui.ctx().clone();
+            self.save_current_to_library(&ctx);
+        }
+        if open_lib_folder {
+            let _ = fs::create_dir_all(&self.library_dir);
+            open_folder_in_explorer(&self.library_dir);
+        }
+
+        // Lazily load missing thumbnails from disk
         let ctx_ref = ui.ctx().clone();
         for entry in &self.library_entries {
             if !self.library_thumbs.contains_key(&entry.id) && entry.thumb_path.is_file() {
@@ -1487,130 +1883,484 @@ impl BesoOpticsApp {
             }
         }
 
-        let total_badge = format!("{}", self.library_entries.len());
+        let filtered: Vec<LibraryEntry> = self
+            .library_entries
+            .iter()
+            .filter(|e| e.payload.matches_filter(self.library_filter))
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            surface_card(ui, "No Saved Crosshairs Yet", None, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Click the ☆ star on any Featured crosshair, save a creation from Designer, or click Import Image above.",
+                    )
+                    .size(11.5)
+                    .color(tp.text_tertiary),
+                );
+            });
+            return;
+        }
+
+        let avail_w = ui.available_width().max(320.0);
+        let cols = ((avail_w / 148.0).floor() as usize).clamp(2, 5);
+        let gap = 10.0_f32;
+        let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let tile_h = 124.0_f32;
+
         let mut load_entry: Option<LibraryEntry> = None;
         let mut delete_id: Option<String> = None;
-        let mut open_lib_folder = false;
 
-        surface_card(ui, tr("Saved Crosshairs"), Some(&total_badge), |ui| {
-            segmented_control(
-                ui,
-                "lib_filter_seg",
-                &mut self.library_filter,
-                &[
-                    (LibraryFilter::All, "All"),
-                    (LibraryFilter::Holo, "Red Dots"),
-                    (LibraryFilter::Scope, "Scopes"),
-                    (LibraryFilter::Sandbox, "Sandbox"),
-                ],
-                24.0,
-                false,
-            );
-            ui.add_space(8.0);
+        for row in filtered.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in row {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 26.0, rect.top() + 6.0), Vec2::splat(20.0));
+                    let del_resp = ui.interact(del_rect, Id::new(format!("sav_del_{}", entry.id)), Sense::click());
 
-            let filtered: Vec<&LibraryEntry> = self
-                .library_entries
-                .iter()
-                .filter(|e| e.payload.matches_filter(self.library_filter))
-                .collect();
+                    let p = ui.painter();
+                    let bg = if resp.hovered() && !del_resp.hovered() {
+                        tp.bg_input_hover
+                    } else {
+                        tp.bg_card
+                    };
+                    p.rect_filled(rect, CornerRadius::same(10), bg);
+                    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
 
-            if filtered.is_empty() {
-                ui.label(
-                    RichText::new("No saved crosshairs here yet. Design one, draw in Sandbox, or import a PNG above.")
-                        .size(11.0)
-                        .color(tp.text_tertiary),
-                );
-            } else {
-                for entry in filtered {
-                    egui::Frame::NONE
-                        .fill(tp.bg_input)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // 42x42 dark thumbnail box
-                                let (tr_rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                                ui.painter().rect_filled(tr_rect, CornerRadius::same(6), Color32::from_rgb(10, 10, 13));
-                                ui.painter().rect_stroke(
-                                    tr_rect,
-                                    CornerRadius::same(6),
-                                    Stroke::new(1.0_f32, HAIRLINE),
-                                    StrokeKind::Inside,
-                                );
-                                if let Some(tex) = self.library_thumbs.get(&entry.id) {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        tr_rect.shrink(3.0),
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                }
+                    if let Some(tex) = self.library_thumbs.get(&entry.id) {
+                        let img_r = Rect::from_center_size(Pos2::new(rect.center().x, rect.center().y - 12.0), Vec2::splat(66.0));
+                        p.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
 
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((ui.available_width() - 122.0).max(70.0));
-                                    ui.label(
-                                        RichText::new(&entry.name)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(tp.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(entry.payload.kind_badge())
-                                            .size(10.0)
-                                            .family(egui::FontFamily::Monospace)
-                                            .color(tp.text_tertiary),
-                                    );
-                                });
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 24.0),
+                        egui::Align2::CENTER_CENTER,
+                        &entry.name,
+                        FontId::proportional(11.5),
+                        tp.text_primary,
+                    );
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        entry.payload.kind_badge(),
+                        FontId::proportional(10.0),
+                        tp.text_tertiary,
+                    );
 
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ghost_danger_button(
-                                        ui,
-                                        &format!("lib_del_{}", entry.id),
-                                        tr("Delete"),
-                                        true,
-                                        Vec2::new(54.0, 24.0),
-                                    ) {
-                                        delete_id = Some(entry.id.clone());
-                                    }
-                                    if secondary_button(
-                                        ui,
-                                        &format!("lib_load_{}", entry.id),
-                                        tr("Load"),
-                                        true,
-                                        Vec2::new(56.0, 24.0),
-                                    ) {
-                                        load_entry = Some(entry.clone());
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(5.0);
+                    if del_resp.hovered() || resp.hovered() {
+                        p.rect_filled(
+                            del_rect,
+                            CornerRadius::same(5),
+                            if del_resp.hovered() {
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 45)
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                        );
+                        p.text(
+                            del_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            FontId::proportional(13.0),
+                            if del_resp.hovered() { STATUS_ERR } else { tp.text_tertiary },
+                        );
+                    }
+
+                    if del_resp.clicked() {
+                        delete_id = Some(entry.id.clone());
+                    } else if resp.clicked() {
+                        load_entry = Some(entry.clone());
+                    }
                 }
-            }
-
-            hairline_sep(ui);
-            if secondary_button(ui, "lib_open_dir", "Open Library Folder", true, Vec2::new(132.0, 24.0)) {
-                open_lib_folder = true;
-            }
-        });
+            });
+            ui.add_space(gap);
+        }
 
         if let Some(entry) = load_entry {
             let ctx = ui.ctx().clone();
             self.load_from_library(&ctx, &entry);
+            self.selected_catalog_id = None;
         }
         if let Some(id) = delete_id {
             match delete_library_entry(&self.library_dir, &id) {
                 Ok(()) => {
                     self.library_entries.retain(|e| e.id != id);
                     self.library_thumbs.remove(&id);
-                    self.set_toast(tp.accent, "Deleted from Library.", false);
+                    self.set_toast(tp.accent, "Removed from Saved.", false);
                 }
                 Err(e) => self.set_toast(STATUS_ERR, e, false),
             }
         }
-        if open_lib_folder {
-            let _ = fs::create_dir_all(&self.library_dir);
-            open_folder_in_explorer(&self.library_dir);
+    }
+
+    fn draw_designer_page(&mut self, ui: &mut egui::Ui) {
+        let tp = pal();
+
+        // Studio top bar: Name + Save + Copy Code + Import PNG + Clear
+        let mut trigger_save = false;
+        let mut trigger_imp_png = false;
+        ui.horizontal(|ui| {
+            let name_hint = self.default_library_save_name();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_name_input)
+                    .desired_width((ui.available_width() - 270.0).max(120.0))
+                    .hint_text(format!("Crosshair name ({name_hint})")),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "des_imp_png", "PNG", true, Vec2::new(50.0, 26.0)) {
+                    trigger_imp_png = true;
+                }
+                if secondary_button(ui, "des_copy_code", "Share", true, Vec2::new(62.0, 26.0)) {
+                    let code = self.sandbox_cfg.encode_share_code();
+                    ui.ctx().copy_text(code);
+                    self.set_toast(STATUS_OK, "Copied BESO1 share code to clipboard.", false);
+                }
+                if primary_button(ui, "des_save_btn", "Save", true, Vec2::new(68.0, 26.0)) {
+                    trigger_save = true;
+                }
+            });
+        });
+
+        if trigger_save {
+            let ctx = ui.ctx().clone();
+            self.save_current_to_library(&ctx);
+        }
+        if trigger_imp_png {
+            #[cfg(windows)]
+            if let Some(p) = win_dialogs::pick_png_file() {
+                let ctx = ui.ctx().clone();
+                self.tab = ActiveTab::Holo;
+                self.designer_tab = DesignerSubTab::CustomPng;
+                self.load_png_from_path(&ctx, p);
+            }
+        }
+
+        ui.add_space(6.0);
+
+        // Horizontal Studio Category Tabs (Crosshair X-inspired, tailored to GTA VI optics)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (tab, label) in [
+                (DesignerSubTab::Lines, "Lines"),
+                (DesignerSubTab::CenterDot, "Center Dot"),
+                (DesignerSubTab::Rings, "Ring & Arcs"),
+                (DesignerSubTab::DrawPad, "Draw Pad"),
+                (DesignerSubTab::CustomPng, "Custom PNG"),
+                (DesignerSubTab::OpticFit, "Optic Fit"),
+            ] {
+                if underline_tab(ui, &format!("dtab_{label}"), label, self.designer_tab == tab) {
+                    self.designer_tab = tab;
+                    if tab == DesignerSubTab::CustomPng {
+                        self.tab = ActiveTab::Holo;
+                        self.holo_cfg.style = HoloStyle::CustomPng;
+                    } else if tab != DesignerSubTab::OpticFit && self.tab != ActiveTab::Sandbox {
+                        self.tab = ActiveTab::Sandbox;
+                    }
+                }
+            }
+        });
+        hairline_sep(ui);
+        ui.add_space(6.0);
+
+        match self.designer_tab {
+            DesignerSubTab::Lines => {
+                surface_card(ui, "Lines & Color", None, |ui| {
+                    swatch_picker(ui, tr("Color"), &HOLO_SWATCHES, &mut self.sandbox_cfg.color);
+                    hairline_sep(ui);
+                    ui.label(RichText::new("Arm Style").size(11.5).color(tp.text_secondary));
+                    ui.add_space(3.0);
+                    segmented_control(
+                        ui,
+                        "des_arms_mode",
+                        &mut self.sandbox_cfg.arms_mode,
+                        &[
+                            (ArmsMode::Off, "Off"),
+                            (ArmsMode::Cross4, "+ Cross"),
+                            (ArmsMode::TPost, "T-Post"),
+                            (ArmsMode::DiagonalX, "X-Diag"),
+                        ],
+                        26.0,
+                        false,
+                    );
+                    if self.sandbox_cfg.arms_mode != ArmsMode::Off {
+                        ui.add_space(8.0);
+                        hairline_slider(ui, "des_arm_l", "Length", &mut self.sandbox_cfg.arm_length, 14.0, 4.0..=46.0, "px");
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_arm_g", "Center Gap", &mut self.sandbox_cfg.arm_gap, 5.0, 0.0..=28.0, "px");
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_arm_w", "Thickness", &mut self.sandbox_cfg.arm_thickness, 1.8, 0.7..=5.0, "px");
+                        ui.add_space(5.0);
+                        ios_switch_row(ui, "des_arm_tap", "Tapered Tips", None, &mut self.sandbox_cfg.arm_taper);
+                    }
+                });
+            }
+            DesignerSubTab::CenterDot => {
+                surface_card(ui, "Center Dot & Chevron", None, |ui| {
+                    ios_switch_row(ui, "des_dot_on", "Enable Center Dot", None, &mut self.sandbox_cfg.dot_enabled);
+                    if self.sandbox_cfg.dot_enabled {
+                        ui.add_space(5.0);
+                        ios_switch_row(ui, "des_dot_hol", "Hollow Ring Style", None, &mut self.sandbox_cfg.dot_hollow);
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_dot_r", "Radius", &mut self.sandbox_cfg.dot_radius, 2.4, 1.0..=16.0, "px");
+                        if self.sandbox_cfg.dot_hollow {
+                            ui.add_space(5.0);
+                            hairline_slider(ui, "des_dot_t", "Ring Width", &mut self.sandbox_cfg.dot_thickness, 1.5, 0.8..=4.5, "px");
+                        }
+                    }
+                    hairline_sep(ui);
+                    ios_switch_row(ui, "des_chev_on", "Center Chevron (^)", None, &mut self.sandbox_cfg.chevron_enabled);
+                    if self.sandbox_cfg.chevron_enabled {
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_chev_s", "Chevron Size", &mut self.sandbox_cfg.chevron_size, 13.0, 5.0..=24.0, "px");
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_chev_w", "Chevron Width", &mut self.sandbox_cfg.chevron_thickness, 1.9, 0.8..=4.5, "px");
+                    }
+                    hairline_sep(ui);
+                    let mut bdc_f = self.sandbox_cfg.bdc_dots as f32;
+                    if hairline_slider(ui, "des_bdc_n", "Bullet Drop Dots (BDC)", &mut bdc_f, 0.0, 0.0..=5.0, "") {
+                        self.sandbox_cfg.bdc_dots = bdc_f.round().clamp(0.0, 5.0) as u8;
+                    }
+                    if self.sandbox_cfg.bdc_dots > 0 {
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_bdc_sp", "Drop Spacing", &mut self.sandbox_cfg.bdc_spacing, 7.5, 5.0..=14.0, "px");
+                    }
+                });
+            }
+            DesignerSubTab::Rings => {
+                surface_card(ui, "Outer Ring & Holo Brackets", None, |ui| {
+                    segmented_control(
+                        ui,
+                        "des_ring_mode",
+                        &mut self.sandbox_cfg.ring_mode,
+                        &[
+                            (RingMode::Off, "Off"),
+                            (RingMode::FullCircle, "Circle"),
+                            (RingMode::QuadArcs, "4 Arcs"),
+                            (RingMode::CornerBox, "Box"),
+                        ],
+                        26.0,
+                        false,
+                    );
+                    if self.sandbox_cfg.ring_mode != RingMode::Off {
+                        ui.add_space(8.0);
+                        hairline_slider(ui, "des_ring_r", "Ring Radius", &mut self.sandbox_cfg.ring_radius, 25.0, 10.0..=48.0, "px");
+                        ui.add_space(5.0);
+                        hairline_slider(ui, "des_ring_w", "Ring Width", &mut self.sandbox_cfg.ring_thickness, 1.7, 0.7..=4.5, "px");
+                        if self.sandbox_cfg.ring_mode == RingMode::QuadArcs {
+                            ui.add_space(5.0);
+                            hairline_slider(ui, "des_ring_g", "Arc Gap", &mut self.sandbox_cfg.ring_gap_deg, 28.0, 10.0..=54.0, "°");
+                        }
+                    }
+                });
+            }
+            DesignerSubTab::DrawPad => {
+                surface_card(ui, "Freehand Symmetry Pad", Some("Ctrl+Z Undo · Shift=Snap"), |ui| {
+                    segmented_control(
+                        ui,
+                        "des_sym_mode",
+                        &mut self.sandbox_cfg.symmetry,
+                        &[
+                            (DrawSymmetry::FourWay, "4-Way"),
+                            (DrawSymmetry::Horizontal, "Mirror X"),
+                            (DrawSymmetry::EightWay, "8-Way"),
+                            (DrawSymmetry::Freehand, "Free"),
+                        ],
+                        24.0,
+                        false,
+                    );
+                    ui.add_space(5.0);
+                    segmented_control(
+                        ui,
+                        "des_pad_tool",
+                        &mut self.sandbox_cfg.tool,
+                        &[
+                            (PadTool::Brush, "Brush"),
+                            (PadTool::Line, "Line"),
+                            (PadTool::Ring, "Ring"),
+                            (PadTool::Eraser, "Eraser"),
+                        ],
+                        25.0,
+                        false,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, "des_undo", "Undo", self.sandbox_history.can_undo(), Vec2::new(62.0, 24.0)) {
+                            self.sandbox_history.undo(&mut self.sandbox_cfg.canvas);
+                        }
+                        if secondary_button(ui, "des_redo", "Redo", self.sandbox_history.can_redo(), Vec2::new(62.0, 24.0)) {
+                            self.sandbox_history.redo(&mut self.sandbox_cfg.canvas);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if secondary_button(ui, "des_clear_pad", "Clear Pad", true, Vec2::new(80.0, 24.0)) {
+                                self.sandbox_history.push(&self.sandbox_cfg.canvas);
+                                self.sandbox_cfg.clear_canvas();
+                            }
+                        });
+                    });
+                    ui.add_space(5.0);
+                    hairline_slider(ui, "des_brush_r", "Brush Size", &mut self.sandbox_cfg.brush_radius, 1.5, 0.7..=4.2, "px");
+                    ui.add_space(8.0);
+                    draw_symmetry_canvas_widget(ui, &mut self.sandbox_cfg, &mut self.sandbox_history, &mut self.sandbox_pad);
+                });
+            }
+            DesignerSubTab::CustomPng => {
+                let png_name = self.holo_custom_png_name.clone();
+                let png_dims = self.holo_custom_png.as_ref().map(|i| i.dimensions());
+                let mut pick_clicked = false;
+                surface_card(ui, "Custom PNG Image", None, |ui| {
+                    if png_drop_strip(
+                        ui,
+                        "des_drop_strip",
+                        self.holo_custom_png_thumb.as_ref(),
+                        png_name.as_deref(),
+                        png_dims,
+                    ) {
+                        pick_clicked = true;
+                    }
+                    if self.holo_custom_png.is_some() {
+                        ui.add_space(8.0);
+                        swatch_picker(ui, tr("Color"), &HOLO_SWATCHES, &mut self.holo_cfg.color);
+                        ui.add_space(6.0);
+                        draw_png_transform_section(
+                            ui,
+                            "des_png",
+                            &mut self.holo_cfg.png_tf,
+                            self.holo_custom_png.as_ref(),
+                            0.88,
+                            &mut self.holo_crop_open,
+                        );
+                    }
+                });
+                if pick_clicked {
+                    #[cfg(windows)]
+                    if let Some(path) = win_dialogs::pick_png_file() {
+                        let ctx = ui.ctx().clone();
+                        self.load_png_from_path(&ctx, path);
+                    }
+                }
+            }
+            DesignerSubTab::OpticFit => {
+                let is_holo = self.tab == ActiveTab::Holo;
+                let cur_scale = if is_holo {
+                    self.holo_cfg.optic_scale
+                } else {
+                    self.sandbox_cfg.optic_scale
+                };
+                let proj_pct = (projected_reticle_fraction(self.optic_model.vanilla_reticle_scale(), cur_scale) * 100.0)
+                    .round() as i32;
+                let badge = format!("{proj_pct}% of lens");
+                let mut auto_zmt = false;
+                let mut pick_zmt = false;
+                surface_card(ui, "In-Game Optic Scale & Glow", Some(&badge), |ui| {
+                    if is_holo {
+                        hairline_slider(
+                            ui,
+                            "des_opt_scale",
+                            tr("Size Inside Sight"),
+                            &mut self.holo_cfg.optic_scale,
+                            1.00,
+                            0.50..=3.00,
+                            "x",
+                        );
+                        ui.add_space(6.0);
+                        hairline_slider(
+                            ui,
+                            "des_opt_bright",
+                            tr("Glow Brightness"),
+                            &mut self.holo_cfg.brightness,
+                            1.15,
+                            0.40..=2.00,
+                            "x",
+                        );
+                        ui.add_space(6.0);
+                        ios_switch_row(ui, "des_hot_core", tr("Bright Center Core"), None, &mut self.holo_cfg.hot_core);
+                    } else {
+                        hairline_slider(
+                            ui,
+                            "des_opt_scale",
+                            tr("Size Inside Sight"),
+                            &mut self.sandbox_cfg.optic_scale,
+                            1.00,
+                            0.50..=3.00,
+                            "x",
+                        );
+                        ui.add_space(6.0);
+                        hairline_slider(
+                            ui,
+                            "des_opt_bright",
+                            tr("Glow Brightness"),
+                            &mut self.sandbox_cfg.brightness,
+                            1.15,
+                            0.40..=2.00,
+                            "x",
+                        );
+                        ui.add_space(6.0);
+                        ios_switch_row(
+                            ui,
+                            "des_dark_out",
+                            "Dark Scope Outline",
+                            Some("Crisp dark border so bright reticles stay visible against daytime sky"),
+                            &mut self.sandbox_cfg.dark_outline,
+                        );
+                    }
+                    if self.wsp_source_path.is_none() {
+                        hairline_sep(ui);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Needs vanilla weapon_surface_presets.zmt for color & size")
+                                    .size(10.5)
+                                    .color(STATUS_WARN),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if secondary_button(ui, "des_zmt_br", tr("Browse"), true, Vec2::new(66.0, 24.0)) {
+                                    pick_zmt = true;
+                                }
+                                if primary_button(ui, "des_zmt_auto", "You Do It", !self.busy, Vec2::new(78.0, 24.0)) {
+                                    auto_zmt = true;
+                                }
+                            });
+                        });
+                    }
+                });
+                if auto_zmt && !self.try_auto_find_zmt() {
+                    pick_zmt = true;
+                }
+                if pick_zmt {
+                    #[cfg(windows)]
+                    if let Some(p) = win_dialogs::pick_zmt_file() {
+                        if let Some(cached) = cache_vanilla_wsp_if_valid(&p) {
+                            self.wsp_source_path = Some(cached);
+                            self.refresh_diagnostics();
+                            self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
+                        } else {
+                            self.set_toast(STATUS_ERR, "Invalid .zmt — failed PSIN hash check.", false);
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                surface_card(ui, "Starter Templates", None, |ui| {
+                    style_chip_grid(
+                        ui,
+                        "des_tpls",
+                        &SandboxTemplate::ALL,
+                        self.sandbox_tpl,
+                        SandboxTemplate::label,
+                        |tpl| {
+                            let prev_col = self.sandbox_cfg.color;
+                            self.sandbox_tpl = tpl;
+                            self.sandbox_cfg = SandboxConfig::from_template(tpl);
+                            if tpl == SandboxTemplate::BlankDraw {
+                                self.sandbox_cfg.color = prev_col;
+                                self.designer_tab = DesignerSubTab::DrawPad;
+                            }
+                            self.tab = ActiveTab::Sandbox;
+                        },
+                    );
+                });
+            }
         }
     }
 
@@ -2091,607 +2841,7 @@ impl BesoOpticsApp {
         ui.add_space(8.0);
         if secondary_button(ui, "btn_close_settings", tr("Back to Optic Studio"), true, Vec2::new(ui.available_width(), 30.0))
         {
-            self.settings_open = false;
-        }
-    }
-
-    fn draw_sandbox_inspector(&mut self, ui: &mut egui::Ui) {
-        let tp = pal();
-
-        surface_card(ui, tr("Crosshair Sandbox"), Some("Custom Builder"), |ui| {
-            ui.label(RichText::new("Starter Templates").size(11.0).color(tp.text_secondary));
-            ui.add_space(3.0);
-            style_chip_grid(
-                ui,
-                "sb_templates",
-                &SandboxTemplate::ALL,
-                self.sandbox_tpl,
-                SandboxTemplate::label,
-                |tpl| {
-                    let prev_col = self.sandbox_cfg.color;
-                    self.sandbox_tpl = tpl;
-                    self.sandbox_cfg = SandboxConfig::from_template(tpl);
-                    if tpl == SandboxTemplate::BlankDraw {
-                        self.sandbox_cfg.color = prev_col;
-                        self.sandbox_draw_open = true;
-                    }
-                },
-            );
-
-            hairline_sep(ui);
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "sb_save", "Save Preset", true, Vec2::new(92.0, 26.0)) {
-                    #[cfg(windows)]
-                    if let Some(p) = win_dialogs::save_beso_preset("my_crosshair.beso") {
-                        match self.sandbox_cfg.save_to_file(&p) {
-                            Ok(()) => self.set_toast(STATUS_OK, format!("Saved {}", p.display()), false),
-                            Err(e) => self.set_toast(STATUS_ERR, e, false),
-                        }
-                    }
-                }
-                if secondary_button(ui, "sb_load", "Load Preset", true, Vec2::new(92.0, 26.0)) {
-                    #[cfg(windows)]
-                    if let Some(p) = win_dialogs::pick_beso_preset() {
-                        match SandboxConfig::load_from_file(&p) {
-                            Ok(loaded) => {
-                                self.sandbox_cfg = loaded;
-                                self.set_toast(STATUS_OK, format!("Loaded {}", p.display()), false);
-                            }
-                            Err(e) => self.set_toast(STATUS_ERR, e, false),
-                        }
-                    }
-                }
-                if secondary_button(ui, "sb_png", "Export PNG", true, Vec2::new(90.0, 26.0)) {
-                    #[cfg(windows)]
-                    if let Some(p) = win_dialogs::save_png_file("sandbox_crosshair.png") {
-                        let rgba = render_sandbox_scope_rgba(&self.sandbox_cfg, 512, false);
-                        match rgba.save(&p) {
-                            Ok(()) => self.set_toast(STATUS_OK, format!("Saved PNG -> {}", p.display()), false),
-                            Err(e) => self.set_toast(STATUS_ERR, format!("PNG export failed: {e}"), false),
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "sb_copy_code", "Copy Code", true, Vec2::new(82.0, 25.0)) {
-                    let code = self.sandbox_cfg.encode_share_code();
-                    ui.ctx().copy_text(code);
-                    self.set_toast(STATUS_OK, "Copied BESO1 share code to clipboard.", false);
-                }
-                let edit = egui::TextEdit::singleline(&mut self.sandbox_import_code)
-                    .desired_width((ui.available_width() - 68.0).max(80.0))
-                    .hint_text("Paste BESO1-... code");
-                ui.add(edit);
-                if secondary_button(ui, "sb_imp_code", "Import", true, Vec2::new(58.0, 25.0)) {
-                    match SandboxConfig::decode_share_code(&self.sandbox_import_code) {
-                        Ok(cfg) => {
-                            self.sandbox_history.push(&self.sandbox_cfg.canvas);
-                            self.sandbox_cfg = cfg;
-                            self.sandbox_import_code.clear();
-                            self.set_toast(STATUS_OK, "Imported crosshair share code.", false);
-                        }
-                        Err(e) => self.set_toast(STATUS_ERR, e, false),
-                    }
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        surface_card(ui, "Target & Color", None, |ui| {
-            ui.label(RichText::new("Preview In 3D Viewport").size(11.0).color(tp.text_secondary));
-            ui.add_space(2.0);
-            segmented_control(
-                ui,
-                "sb_prev_kind",
-                &mut self.sandbox_preview_kind,
-                &[
-                    (SandboxPreviewOptic::Holo, "Red Dot / Holo Sight"),
-                    (SandboxPreviewOptic::Scope, "3D Sniper / Rifle Scope"),
-                ],
-                26.0,
-                false,
-            );
-
-            ui.add_space(6.0);
-            ui.label(RichText::new("Install Sandbox Crosshair On").size(11.0).color(tp.text_secondary));
-            ui.add_space(2.0);
-            if segmented_control(
-                ui,
-                "sb_apply_target",
-                &mut self.sandbox_target,
-                &[
-                    (SandboxTarget::RedDots, "Red Dots & Holos"),
-                    (SandboxTarget::Scopes, "All 3D Scopes"),
-                    (SandboxTarget::Both, "Both"),
-                ],
-                26.0,
-                false,
-            ) {
-                match self.sandbox_target {
-                    SandboxTarget::RedDots => self.sandbox_preview_kind = SandboxPreviewOptic::Holo,
-                    SandboxTarget::Scopes => self.sandbox_preview_kind = SandboxPreviewOptic::Scope,
-                    SandboxTarget::Both => {}
-                }
-            }
-
-            hairline_sep(ui);
-            swatch_picker(ui, "Color", &HOLO_SWATCHES, &mut self.sandbox_cfg.color);
-            ui.add_space(6.0);
-            hairline_slider(
-                ui,
-                "sb_scale",
-                "Size Inside Sight",
-                &mut self.sandbox_cfg.optic_scale,
-                1.00,
-                0.50..=2.50,
-                "x",
-            );
-            ui.add_space(4.0);
-            hairline_slider(
-                ui,
-                "sb_bright",
-                "Glow Brightness",
-                &mut self.sandbox_cfg.brightness,
-                1.15,
-                0.40..=2.00,
-                "x",
-            );
-            if matches!(self.sandbox_target, SandboxTarget::Scopes | SandboxTarget::Both)
-                || self.sandbox_preview_kind == SandboxPreviewOptic::Scope
-            {
-                ui.add_space(4.0);
-                ios_switch_row(
-                    ui,
-                    "sb_outline",
-                    "Dark Scope Outline",
-                    Some("Crisp dark border so bright reticles stay visible against daytime sky"),
-                    &mut self.sandbox_cfg.dark_outline,
-                );
-            }
-        });
-
-        ui.add_space(8.0);
-
-        surface_card(ui, "Crosshair Layers", None, |ui| {
-            // 1. Center Dot / Ring
-            ios_switch_row(ui, "sb_dot_on", "Center Dot / Ring", None, &mut self.sandbox_cfg.dot_enabled);
-            if self.sandbox_cfg.dot_enabled {
-                ui.add_space(4.0);
-                ios_switch_row(ui, "sb_dot_hol", "Hollow Center Ring", None, &mut self.sandbox_cfg.dot_hollow);
-                ui.add_space(4.0);
-                hairline_slider(ui, "sb_dot_r", "Center Radius", &mut self.sandbox_cfg.dot_radius, 2.4, 1.0..=16.0, "px");
-                if self.sandbox_cfg.dot_hollow {
-                    ui.add_space(4.0);
-                    hairline_slider(
-                        ui,
-                        "sb_dot_t",
-                        "Center Ring Width",
-                        &mut self.sandbox_cfg.dot_thickness,
-                        1.5,
-                        0.8..=4.5,
-                        "px",
-                    );
-                }
-            }
-
-            hairline_sep(ui);
-
-            // 2. Crosshair Arms
-            ui.label(RichText::new("Crosshair Arms").size(11.5).color(tp.text_primary));
-            ui.add_space(3.0);
-            segmented_control(
-                ui,
-                "sb_arms_mode",
-                &mut self.sandbox_cfg.arms_mode,
-                &[
-                    (ArmsMode::Off, "Off"),
-                    (ArmsMode::Cross4, "+ Cross"),
-                    (ArmsMode::TPost, "T-Post"),
-                    (ArmsMode::DiagonalX, "X-Diag"),
-                ],
-                25.0,
-                false,
-            );
-            if self.sandbox_cfg.arms_mode != ArmsMode::Off {
-                ui.add_space(5.0);
-                hairline_slider(ui, "sb_arm_l", "Arm Length", &mut self.sandbox_cfg.arm_length, 18.0, 4.0..=46.0, "px");
-                ui.add_space(4.0);
-                hairline_slider(ui, "sb_arm_g", "Center Gap", &mut self.sandbox_cfg.arm_gap, 6.5, 0.0..=28.0, "px");
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_arm_w",
-                    "Line Width",
-                    &mut self.sandbox_cfg.arm_thickness,
-                    1.7,
-                    0.7..=5.0,
-                    "px",
-                );
-                ui.add_space(4.0);
-                ios_switch_row(ui, "sb_arm_tap", "Pointed Tapered Tips", None, &mut self.sandbox_cfg.arm_taper);
-            }
-
-            hairline_sep(ui);
-
-            // 3. Outer Ring / Holo Brackets
-            ui.label(RichText::new("Outer Ring & Brackets").size(11.5).color(tp.text_primary));
-            ui.add_space(3.0);
-            segmented_control(
-                ui,
-                "sb_ring_mode",
-                &mut self.sandbox_cfg.ring_mode,
-                &[
-                    (RingMode::Off, "Off"),
-                    (RingMode::FullCircle, "Circle"),
-                    (RingMode::QuadArcs, "4 Arcs"),
-                    (RingMode::CornerBox, "Box"),
-                ],
-                25.0,
-                false,
-            );
-            if self.sandbox_cfg.ring_mode != RingMode::Off {
-                ui.add_space(5.0);
-                hairline_slider(
-                    ui,
-                    "sb_ring_r",
-                    "Ring Radius",
-                    &mut self.sandbox_cfg.ring_radius,
-                    25.0,
-                    10.0..=48.0,
-                    "px",
-                );
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_ring_w",
-                    "Ring Width",
-                    &mut self.sandbox_cfg.ring_thickness,
-                    1.7,
-                    0.7..=4.5,
-                    "px",
-                );
-                if self.sandbox_cfg.ring_mode == RingMode::QuadArcs {
-                    ui.add_space(4.0);
-                    hairline_slider(
-                        ui,
-                        "sb_ring_g",
-                        "Arc Gap",
-                        &mut self.sandbox_cfg.ring_gap_deg,
-                        24.0,
-                        10.0..=54.0,
-                        "°",
-                    );
-                }
-            }
-
-            hairline_sep(ui);
-
-            // 4. Chevron & BDC Holdover Dots
-            ios_switch_row(ui, "sb_chev_on", "Center Chevron (^)", None, &mut self.sandbox_cfg.chevron_enabled);
-            if self.sandbox_cfg.chevron_enabled {
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_chev_s",
-                    "Chevron Size",
-                    &mut self.sandbox_cfg.chevron_size,
-                    14.0,
-                    5.0..=24.0,
-                    "px",
-                );
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_chev_w",
-                    "Chevron Width",
-                    &mut self.sandbox_cfg.chevron_thickness,
-                    1.9,
-                    0.8..=4.5,
-                    "px",
-                );
-            }
-            ui.add_space(4.0);
-            let mut bdc_f = self.sandbox_cfg.bdc_dots as f32;
-            if hairline_slider(ui, "sb_bdc_n", "Drop Dots (BDC)", &mut bdc_f, 0.0, 0.0..=5.0, "") {
-                self.sandbox_cfg.bdc_dots = bdc_f.round().clamp(0.0, 5.0) as u8;
-            }
-            if self.sandbox_cfg.bdc_dots > 0 {
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_bdc_sp",
-                    "Drop Dot Spacing",
-                    &mut self.sandbox_cfg.bdc_spacing,
-                    7.5,
-                    5.0..=14.0,
-                    "px",
-                );
-            }
-        });
-
-        ui.add_space(8.0);
-
-        surface_card(ui, "Freehand Symmetry Pad", Some("Ctrl+Z Undo · Shift=Snap"), |ui| {
-            collapsible_section(ui, "sb_draw_acc", "Open Mirror Drawing Canvas", &mut self.sandbox_draw_open, |ui| {
-                segmented_control(
-                    ui,
-                    "sb_sym_mode",
-                    &mut self.sandbox_cfg.symmetry,
-                    &[
-                        (DrawSymmetry::FourWay, "4-Way"),
-                        (DrawSymmetry::Horizontal, "Mirror X"),
-                        (DrawSymmetry::EightWay, "8-Way"),
-                        (DrawSymmetry::Freehand, "Free"),
-                    ],
-                    24.0,
-                    false,
-                );
-                ui.add_space(5.0);
-                segmented_control(
-                    ui,
-                    "sb_pad_tool",
-                    &mut self.sandbox_cfg.tool,
-                    &[
-                        (PadTool::Brush, "Brush"),
-                        (PadTool::Line, "Line"),
-                        (PadTool::Ring, "Ring"),
-                        (PadTool::Eraser, "Eraser"),
-                    ],
-                    25.0,
-                    false,
-                );
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    if secondary_button(
-                        ui,
-                        "sb_undo",
-                        "Undo",
-                        self.sandbox_history.can_undo(),
-                        Vec2::new(60.0, 24.0),
-                    ) {
-                        self.sandbox_history.undo(&mut self.sandbox_cfg.canvas);
-                    }
-                    if secondary_button(
-                        ui,
-                        "sb_redo",
-                        "Redo",
-                        self.sandbox_history.can_redo(),
-                        Vec2::new(60.0, 24.0),
-                    ) {
-                        self.sandbox_history.redo(&mut self.sandbox_cfg.canvas);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, "sb_clear_pad", "Clear Pad", true, Vec2::new(78.0, 24.0)) {
-                            self.sandbox_history.push(&self.sandbox_cfg.canvas);
-                            self.sandbox_cfg.clear_canvas();
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                hairline_slider(
-                    ui,
-                    "sb_brush_r",
-                    "Brush Size",
-                    &mut self.sandbox_cfg.brush_radius,
-                    1.5,
-                    0.7..=4.2,
-                    "px",
-                );
-                ui.add_space(6.0);
-                draw_symmetry_canvas_widget(
-                    ui,
-                    &mut self.sandbox_cfg,
-                    &mut self.sandbox_history,
-                    &mut self.sandbox_pad,
-                );
-            });
-        });
-    }
-
-    fn draw_holo_inspector(&mut self, ui: &mut egui::Ui) {
-        let tp = pal();
-        self.sync_holo_install_flags();
-
-        surface_card(ui, tr("Choose Reticle"), None, |ui| {
-            style_chip_grid(ui, "holo_styles", &HoloStyle::ALL, self.holo_cfg.style, HoloStyle::label, |s| {
-                let prev_col = self.holo_cfg.color;
-                let prev_br = self.holo_cfg.brightness;
-                let prev_core = self.holo_cfg.hot_core;
-                let prev_os = self.holo_cfg.optic_scale;
-                let prev_tf = self.holo_cfg.png_tf;
-                let (p, r, d) = (
-                    self.holo_cfg.apply_pistol_holo,
-                    self.holo_cfg.apply_rifle_holo,
-                    self.holo_cfg.apply_red_dots,
-                );
-                self.holo_cfg = HoloConfig::preset(s);
-                self.holo_cfg.color = prev_col;
-                self.holo_cfg.brightness = prev_br;
-                self.holo_cfg.hot_core = prev_core;
-                self.holo_cfg.optic_scale = prev_os;
-                self.holo_cfg.apply_pistol_holo = p;
-                self.holo_cfg.apply_rifle_holo = r;
-                self.holo_cfg.apply_red_dots = d;
-                self.holo_cfg.png_tf = prev_tf;
-                if s == HoloStyle::CustomPng && self.holo_install_mode == HoloInstallMode::LiveSixPack {
-                    self.holo_install_mode = HoloInstallMode::AllSights;
-                }
-            });
-
-            hairline_sep(ui);
-            ui.label(RichText::new(tr("Apply To")).size(11.0).color(tp.text_secondary));
-            ui.add_space(3.0);
-            let mut pick_custom = self.holo_install_mode != HoloInstallMode::AllSights;
-            if segmented_control(
-                ui,
-                "holo_install_simple",
-                &mut pick_custom,
-                &[(false, tr("All Red Dots")), (true, tr("Choose Sights"))],
-                26.0,
-                false,
-            ) {
-                self.holo_install_mode = if pick_custom {
-                    HoloInstallMode::PickSights
-                } else {
-                    HoloInstallMode::AllSights
-                };
-            }
-
-            ui.add_space(4.0);
-            if !pick_custom {
-                ui.label(
-                    RichText::new("Replaces every pistol & rifle red-dot and holo sight with this reticle.")
-                        .size(10.5)
-                        .color(tp.text_tertiary),
-                );
-            } else {
-                ui.add_space(2.0);
-                if self.holo_cfg.style != HoloStyle::CustomPng {
-                    let mut mix_pack = self.holo_install_mode == HoloInstallMode::LiveSixPack;
-                    if ios_switch_row(
-                        ui,
-                        "h_t_mix",
-                        "Different Shape Per Sight",
-                        Some("Gives each of the 6 gun-store sights its own built-in shape"),
-                        &mut mix_pack,
-                    ) {
-                        self.holo_install_mode = if mix_pack {
-                            HoloInstallMode::LiveSixPack
-                        } else {
-                            HoloInstallMode::PickSights
-                        };
-                    }
-                    ui.add_space(3.0);
-                }
-                if self.holo_install_mode != HoloInstallMode::LiveSixPack {
-                    ios_switch_row(ui, "h_t_pi", "Pistol Holo", None, &mut self.holo_cfg.apply_pistol_holo);
-                    ui.add_space(2.0);
-                    ios_switch_row(ui, "h_t_ri", "Rifle Holos", None, &mut self.holo_cfg.apply_rifle_holo);
-                    ui.add_space(2.0);
-                    ios_switch_row(ui, "h_t_rd", "Red-Dot Sights", None, &mut self.holo_cfg.apply_red_dots);
-                }
-            }
-        });
-
-        self.sync_holo_install_flags();
-        ui.add_space(8.0);
-
-        let proj_pct =
-            (projected_reticle_fraction(self.optic_model.vanilla_reticle_scale(), self.holo_cfg.optic_scale) * 100.0)
-                .round() as i32;
-        let badge = format!("{proj_pct}% of lens");
-        surface_card(ui, tr("Size & Color"), Some(&badge), |ui| {
-            hairline_slider(
-                ui,
-                "holo_optic_scale",
-                tr("Size Inside Sight"),
-                &mut self.holo_cfg.optic_scale,
-                1.00,
-                0.50..=3.00,
-                "x",
-            );
-            ui.add_space(6.0);
-            swatch_picker(ui, tr("Color"), &HOLO_SWATCHES, &mut self.holo_cfg.color);
-            ui.add_space(6.0);
-            hairline_slider(ui, "h_bright", tr("Glow Brightness"), &mut self.holo_cfg.brightness, 1.00, 0.40..=2.00, "x");
-            ui.add_space(4.0);
-            ios_switch_row(ui, "h_core", tr("Bright Center Core"), None, &mut self.holo_cfg.hot_core);
-
-            if self.wsp_source_path.is_none() {
-                hairline_sep(ui);
-                let mut trigger_auto_zmt = false;
-                let mut trigger_pick_zmt = false;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Needs vanilla weapon_surface_presets.zmt for color & size")
-                            .size(10.5)
-                            .color(STATUS_WARN),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, "btn_zmt", "Browse", true, Vec2::new(66.0, 24.0)) {
-                            trigger_pick_zmt = true;
-                        }
-                        if primary_button(ui, "btn_zmt_auto", "You Do It", !self.busy, Vec2::new(78.0, 24.0)) {
-                            trigger_auto_zmt = true;
-                        }
-                    });
-                });
-                if trigger_auto_zmt && !self.try_auto_find_zmt() {
-                    trigger_pick_zmt = true;
-                }
-                if trigger_pick_zmt {
-                    #[cfg(windows)]
-                    if let Some(p) = win_dialogs::pick_zmt_file() {
-                        match cache_vanilla_wsp_if_valid(&p) {
-                            Some(cached) => {
-                                self.wsp_source_path = Some(cached);
-                                self.refresh_diagnostics();
-                                self.set_toast(STATUS_OK, "Verified & cached vanilla .zmt globally.", false);
-                            }
-                            None => self.set_toast(
-                                STATUS_ERR,
-                                "Invalid .zmt — failed GTA VI PSIN parameter hash check.",
-                                false,
-                            ),
-                        }
-                    }
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-
-        if self.holo_cfg.style == HoloStyle::CustomPng {
-            let png_name = self.holo_custom_png_name.clone();
-            let png_dims = self.holo_custom_png.as_ref().map(|i| i.dimensions());
-            let mut pick_clicked = false;
-            surface_card(ui, "Custom Image", None, |ui| {
-                if png_drop_strip(
-                    ui,
-                    "holo_drop_strip",
-                    self.holo_custom_png_thumb.as_ref(),
-                    png_name.as_deref(),
-                    png_dims,
-                ) {
-                    pick_clicked = true;
-                }
-                if self.holo_custom_png.is_some() {
-                    ui.add_space(8.0);
-                    draw_png_transform_section(
-                        ui,
-                        "holo_png",
-                        &mut self.holo_cfg.png_tf,
-                        self.holo_custom_png.as_ref(),
-                        0.88,
-                        &mut self.holo_crop_open,
-                    );
-                }
-            });
-            if pick_clicked {
-                #[cfg(windows)]
-                if let Some(path) = win_dialogs::pick_png_file() {
-                    let ctx = ui.ctx().clone();
-                    self.load_png_from_path(&ctx, path);
-                }
-            }
-        } else {
-            surface_card(ui, tr("Shape Details"), None, |ui| {
-                hairline_slider(ui, "h_size", "Shape Scale", &mut self.holo_cfg.size, 1.00, 0.55..=1.45, "x");
-                if self.holo_cfg.style != HoloStyle::CleanDot {
-                    ui.add_space(4.0);
-                    hairline_slider(ui, "h_thick", "Line Width", &mut self.holo_cfg.thickness, 1.00, 0.60..=2.00, "x");
-                }
-                ui.add_space(4.0);
-                let (def_dot, dot_range) = if self.holo_cfg.style == HoloStyle::CleanDot {
-                    (1.35, 0.35..=2.00)
-                } else {
-                    (1.00, 0.0..=2.00)
-                };
-                hairline_slider(ui, "h_dot", "Center Dot", &mut self.holo_cfg.dot_size, def_dot, dot_range, "x");
-            });
+            self.nav_page = NavPage::Crosshairs;
         }
     }
 
@@ -2818,143 +2968,6 @@ impl BesoOpticsApp {
         });
     }
 
-    fn draw_runner_card(&mut self, ui: &mut egui::Ui) {
-        let tp = pal();
-        let runner_path = Path::new(self.runner_dir.trim());
-        let installed = installed_dgtex_count(runner_path);
-        let badge = if installed > 0 {
-            format!("{installed} active")
-        } else {
-            tr("Default").into()
-        };
-
-        surface_card(ui, tr("Game Folder"), Some(&badge), |ui| {
-            if !self.detected_ports.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                    let ports = self.detected_ports.clone();
-                    for port in ports {
-                        let active = Path::new(self.runner_dir.trim()) == port.path;
-                        let galley =
-                            ui.painter().layout_no_wrap(port.name.clone(), FontId::proportional(11.0), Color32::WHITE);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 23.0), Sense::click());
-                        let fill = if active {
-                            tp.accent
-                        } else if resp.hovered() {
-                            tp.bg_input_hover
-                        } else {
-                            tp.bg_input
-                        };
-                        ui.painter().rect_filled(r, CornerRadius::same(6), fill);
-                        ui.painter().text(
-                            r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &port.name,
-                            FontId::proportional(11.0),
-                            if active { tp.accent_fg } else { tp.text_secondary },
-                        );
-                        if resp.clicked() {
-                            if self.wsp_source_path.is_none() {
-                                self.wsp_source_path = find_vanilla_wsp(&port.path);
-                            }
-                            self.runner_dir = port.path.to_string_lossy().into_owned();
-                            self.refresh_diagnostics();
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-            }
-
-            ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.runner_dir)
-                    .desired_width(ui.available_width() - 82.0)
-                    .hint_text(r"C:\Users\You\AppData\Local\VODKA");
-                if ui.add(edit).changed() {
-                    if self.wsp_source_path.is_none() {
-                        self.wsp_source_path = find_vanilla_wsp(Path::new(self.runner_dir.trim()));
-                    }
-                    self.refresh_diagnostics();
-                }
-                if secondary_button(ui, "btn_runner_browse", tr("Browse"), true, Vec2::new(72.0, 24.0)) {
-                    #[cfg(windows)]
-                    if let Some(dir) = win_dialogs::pick_runner_folder() {
-                        if self.wsp_source_path.is_none() {
-                            self.wsp_source_path = find_vanilla_wsp(&dir);
-                        }
-                        self.runner_dir = dir.to_string_lossy().into_owned();
-                        self.refresh_diagnostics();
-                    }
-                }
-            });
-
-            if self.detected_ports.len() > 1 {
-                ui.add_space(6.0);
-                ios_switch_row(
-                    ui,
-                    "apply_all_ports",
-                    "Sync All Detected Ports",
-                    Some("Installs to VODKA, Tequila, and other detected ports together"),
-                    &mut self.apply_all_ports,
-                );
-            }
-
-            ui.add_space(5.0);
-            let runner_path = PathBuf::from(self.runner_dir.trim());
-            let has_tex = has_texture_loader(&runner_path);
-            let has_vfs = has_vfs_loader(&runner_path);
-            let xinput_off = runner_path.join("xinput1_4.dll.off").is_file()
-                && !runner_path.join("xinput1_4.dll").is_file();
-            let (col, msg, quick_action): (Color32, &str, Option<&str>) = if !runner_path.is_dir() {
-                (STATUS_ERR, "Game folder not found", None)
-            } else if xinput_off {
-                (STATUS_WARN, "xinput1_4.dll is disabled (.off)", Some("enable_xinput"))
-            } else if has_tex && has_vfs {
-                (STATUS_OK, "Ready to install", None)
-            } else if has_tex {
-                (
-                    STATUS_OK,
-                    "Texture loader ready (add vise-vfs.asi for color & size)",
-                    Some("install_vise"),
-                )
-            } else {
-                (STATUS_WARN, "Install VISE or texswap.asi in game folder", Some("install_vise"))
-            };
-            let mut trigger_card_action: Option<&str> = None;
-            let mut trigger_card_troubleshoot = false;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(msg).size(11.0).color(col));
-                if let Some(act) = quick_action {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, "btn_card_help", "Help", true, Vec2::new(48.0, 22.0)) {
-                            trigger_card_troubleshoot = true;
-                        }
-                        if primary_button(ui, "btn_card_you_do_it", "You Do It", !self.busy, Vec2::new(78.0, 22.0)) {
-                            trigger_card_action = Some(act);
-                        }
-                    });
-                }
-            });
-            if let Some(act) = trigger_card_action {
-                match act {
-                    "enable_xinput" => {
-                        match fix_enable_xinput(&runner_path) {
-                            Ok(m) => self.set_toast(STATUS_OK, m, false),
-                            Err(e) => self.set_toast(STATUS_ERR, e, false),
-                        }
-                        self.refresh_diagnostics();
-                    }
-                    "install_vise" => {
-                        self.start_vise_install();
-                    }
-                    _ => {}
-                }
-            }
-            if trigger_card_troubleshoot {
-                self.settings_open = true;
-                self.refresh_diagnostics();
-            }
-        });
-    }
 }
 
 impl eframe::App for BesoOpticsApp {
@@ -2966,7 +2979,7 @@ impl eframe::App for BesoOpticsApp {
             }
         }
 
-        if self.tab == ActiveTab::Sandbox && !self.settings_open && !self.library_open && !ctx.wants_keyboard_input() {
+        if self.tab == ActiveTab::Sandbox && self.nav_page == NavPage::Designer && !ctx.wants_keyboard_input() {
             let (undo, redo) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl || i.modifiers.command;
                 let z = ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift;
@@ -3054,55 +3067,42 @@ impl eframe::App for BesoOpticsApp {
         self.draw_nav_rail(ctx);
 
         let tp = pal();
-        egui::SidePanel::right("beso_right_inspector")
-            .exact_width(384.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(tp.bg_app)
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                    .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 14,
-                        top: 12,
-                        bottom: 8,
-                    }),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("right_inspector_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.settings_open {
-                            self.draw_settings_inspector(ui);
-                        } else if self.library_open {
-                            self.draw_library_inspector(ui);
-                        } else {
-                            match self.tab {
-                                ActiveTab::Holo => self.draw_holo_inspector(ui),
-                                ActiveTab::Scope => self.draw_scope_inspector(ui),
-                                ActiveTab::Sandbox => self.draw_sandbox_inspector(ui),
-                            }
-                        }
-                        ui.add_space(8.0);
-                        self.draw_runner_card(ui);
-                        ui.add_space(10.0);
-                    });
-            });
+        if self.nav_page != NavPage::Settings {
+            egui::SidePanel::right("beso_right_preview")
+                .exact_width(356.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(tp.bg_app)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 14,
+                            top: 12,
+                            bottom: 10,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    self.draw_preview_sidebar(ui);
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(tp.bg_app).inner_margin(egui::Margin::symmetric(18, 12)))
             .show(ctx, |ui| {
-                let avail = ui.available_rect_before_wrap();
-                let stage_w = avail.width().min((avail.height() - 68.0).max(260.0)).clamp(260.0, 500.0);
-                let total_h = (stage_w + 68.0).min(avail.height());
-                let x0 = avail.center().x - stage_w * 0.5;
-                let y0 = (avail.center().y - total_h * 0.5).max(avail.top());
-                let stage_rect = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(stage_w, total_h));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
-                    ui.set_width(stage_w);
-                    self.draw_left_column(ui);
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("main_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.nav_page {
+                        NavPage::Crosshairs => self.draw_crosshairs_page(ui),
+                        NavPage::Designer => self.draw_designer_page(ui),
+                        NavPage::Settings => {
+                            let max_w = ui.available_width().min(720.0);
+                            ui.set_max_width(max_w);
+                            self.draw_settings_inspector(ui);
+                            ui.add_space(12.0);
+                        }
+                    });
             });
 
         let toast_visible = self
@@ -3425,17 +3425,6 @@ fn locate_presets_dir() -> PathBuf {
     PathBuf::from("presets")
 }
 
-fn has_texture_loader(runner: &Path) -> bool {
-    runner.join("plugins").join("vise-textures.asi").is_file()
-        || runner.join("plugins").join("texswap.asi").is_file()
-        || runner.join("mods").join("texswap.asi").is_file()
-        || runner.join("scripts").join("texswap.asi").is_file()
-}
-
-fn has_vfs_loader(runner: &Path) -> bool {
-    runner.join("plugins").join("vise-vfs.asi").is_file()
-}
-
 fn installed_dgtex_count(runner: &Path) -> usize {
     let dir = runner.join("mods").join("textures").join("custom-optics");
     fs::read_dir(dir)
@@ -3447,12 +3436,46 @@ fn installed_dgtex_count(runner: &Path) -> usize {
         .unwrap_or(0)
 }
 
+fn underline_tab(ui: &mut egui::Ui, id: &str, label: &str, active: bool) -> bool {
+    let tp = pal();
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), Color32::WHITE);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 22.0, 30.0), Sense::click());
+    let _ = id;
+    let p = ui.painter();
+    if resp.hovered() && !active {
+        p.rect_filled(r, CornerRadius::same(6), tp.bg_input);
+    }
+    p.text(
+        Pos2::new(r.center().x, r.center().y - 1.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        if active {
+            tp.text_primary
+        } else if resp.hovered() {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        },
+    );
+    if active {
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(r.left() + 8.0, r.bottom() - 2.0), Pos2::new(r.right() - 8.0, r.bottom())),
+            CornerRadius::same(1),
+            tp.accent,
+        );
+    }
+    resp.clicked()
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BesoOptics — GTA VI 3D Scope, Holo & Crosshair Studio")
-            .with_inner_size([1120.0, 690.0])
-            .with_min_inner_size([960.0, 580.0])
+            .with_inner_size([1200.0, 720.0])
+            .with_min_inner_size([980.0, 600.0])
             .with_icon(logo::build_window_icon())
             .with_drag_and_drop(true),
         ..Default::default()

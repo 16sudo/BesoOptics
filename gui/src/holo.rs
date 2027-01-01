@@ -102,6 +102,7 @@ pub enum HoloStyle {
 }
 
 impl HoloStyle {
+    #[cfg(test)]
     pub const ALL: [HoloStyle; 7] = [
         HoloStyle::EoTechRing,
         HoloStyle::CleanDot,

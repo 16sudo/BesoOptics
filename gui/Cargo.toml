@@ -1,6 +1,6 @@
 [package]
 name = "beso-optics"
-version = "2.6.0"
+version = "3.0.0"
 edition = "2021"
 description = "BesoOptics — 1:1 Calibrated 3D Sniper Scopes, Holo & Red-Dot Studio for GTA VI"
 

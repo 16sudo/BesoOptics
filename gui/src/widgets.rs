@@ -22,7 +22,7 @@ pub fn surface_card(ui: &mut egui::Ui, title: &str, badge: Option<&str>, body: i
                     ui.label(RichText::new(title).size(12.5).strong().color(tp.text_primary));
                     if let Some(b) = badge {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(b).monospace().size(10.5).color(tp.text_tertiary));
+                            ui.label(RichText::new(b).size(11.0).color(tp.text_tertiary));
                         });
                     }
                 });

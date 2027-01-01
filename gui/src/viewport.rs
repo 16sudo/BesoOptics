@@ -418,16 +418,17 @@ fn draw_optic_stage_common(
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
 
     // Top-left minimal live camera / sight badge (clickable to spring back to 1:1 ADS when tilted or zoomed)
+    let _ = sight_label;
     let status_text = if toggles.mode_3d && (cache.anim_yaw_deg.abs() > 0.5 || cache.anim_pitch_deg.abs() > 0.5) {
-        format!("{:+.0}° / {:+.0}° · Reset 1:1", -cache.anim_yaw_deg, cache.anim_pitch_deg)
+        format!("{:+.0}° / {:+.0}° · Reset", -cache.anim_yaw_deg, cache.anim_pitch_deg)
     } else if (cache.anim_zoom - 1.0).abs() > 0.03 {
-        format!("{:.2}x · Reset 1:1", cache.anim_zoom)
+        format!("{:.2}x · Reset", cache.anim_zoom)
     } else if !toggles.mode_3d {
-        format!("2D Align · {sight_label}")
+        "2D Align".to_string()
     } else if include_bc4 && toggles.show_bc4 {
-        format!("BC4 128px · {sight_label}")
+        "BC4 128px".to_string()
     } else {
-        format!("1:1 ADS · {sight_label}")
+        "1:1 ADS".to_string()
     };
 
     if paint_hud_pill(ui, &p, Pos2::new(rect.left() + 10.0, rect.top() + 10.0), &status_text, cache.is_off_ads()) {
@@ -585,7 +586,7 @@ fn draw_utility_pills(
 
 fn paint_hud_pill(ui: &mut egui::Ui, p: &egui::Painter, pos: Pos2, text: &str, clickable: bool) -> bool {
     let tp = pal();
-    let galley = p.layout_no_wrap(text.to_owned(), FontId::monospace(10.0), tp.text_primary);
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(10.5), tp.text_primary);
     let r = Rect::from_min_size(pos, Vec2::new(galley.size().x + 14.0, 22.0));
     let resp = ui.interact(r, Id::new("vp_hud_reset_pill"), if clickable { Sense::click() } else { Sense::hover() });
     let fill = if clickable && resp.hovered() {

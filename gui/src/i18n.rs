@@ -136,6 +136,36 @@ pub fn tr(key: &'static str) -> &'static str {
         (Lang::De, "Delete") => "Löschen",
         (Lang::Ru, "Delete") => "Удалить",
 
+        (Lang::Es, "Crosshairs") => "Miras",
+        (Lang::Pt, "Crosshairs") => "Miras",
+        (Lang::Fr, "Crosshairs") => "Réticules",
+        (Lang::De, "Crosshairs") => "Fadenkreuze",
+        (Lang::Ru, "Crosshairs") => "Прицелы",
+
+        (Lang::Es, "Designer") => "Diseñador",
+        (Lang::Pt, "Designer") => "Designer",
+        (Lang::Fr, "Designer") => "Créateur",
+        (Lang::De, "Designer") => "Designer",
+        (Lang::Ru, "Designer") => "Дизайнер",
+
+        (Lang::Es, "Featured") => "Destacados",
+        (Lang::Pt, "Featured") => "Destaques",
+        (Lang::Fr, "Featured") => "En vedette",
+        (Lang::De, "Featured") => "Empfohlen",
+        (Lang::Ru, "Featured") => "Популярные",
+
+        (Lang::Es, "Saved") => "Guardados",
+        (Lang::Pt, "Saved") => "Salvos",
+        (Lang::Fr, "Saved") => "Enregistrés",
+        (Lang::De, "Saved") => "Gespeichert",
+        (Lang::Ru, "Saved") => "Сохранённые",
+
+        (Lang::Es, "Scopes") => "Miras 3D",
+        (Lang::Pt, "Scopes") => "Lunetas 3D",
+        (Lang::Fr, "Scopes") => "Lunettes 3D",
+        (Lang::De, "Scopes") => "Zielfernrohre",
+        (Lang::Ru, "Scopes") => "Оптика 3D",
+
         (Lang::Es, "Settings & Help") => "Ajustes y Ayuda",
         (Lang::Pt, "Settings & Help") => "Ajustes e Ajuda",
         (Lang::Fr, "Settings & Help") => "Paramètres & Aide",
