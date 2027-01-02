@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, reticle/optic bug, or UI issue
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: BesoOptics Version
+      placeholder: e.g. v3.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: runner
+    attributes:
+      label: Runner / Launcher
+      options:
+        - Darner
+        - VODKA Continued
+        - LMB
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Crosshair / Reticle Designer
+        - Sniper Reticle
+        - 3D Optic Preview
+        - Apply / Restore
+        - Updater / Settings
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and the exact steps to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots or vise.log (optional)
+      description: Paste relevant vise.log lines or attach screenshots. Never paste tokens, passwords, or private account info.
+    validations:
+      required: false
