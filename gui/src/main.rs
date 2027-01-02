@@ -24,9 +24,9 @@ mod win_dialogs;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use image::{imageops::FilterType, RgbaImage};
@@ -54,7 +54,10 @@ use theme::{
     current_theme, lerp_color, paint_top_ribbon, pal, set_theme, UiTheme, ANIM_SECS, HAIRLINE, STATUS_ERR, STATUS_OK,
     STATUS_WARN,
 };
-use updater::{open_url_in_browser, spawn_update_check, UpdateStatus, CURRENT_VERSION, REPO_RELEASES_URL};
+use updater::{
+    load_auto_update, open_url_in_browser, save_auto_update, spawn_update_check, UpdateStatus,
+    CURRENT_VERSION, REPO_ISSUES_URL, REPO_RELEASES_URL,
+};
 use viewport::{
     draw_holo_stage, draw_scope_stage, hairline_sep, projected_reticle_fraction, Backdrop, OpticModel,
     ScopeMagnification, ViewportCache, ViewportToggles,
@@ -241,8 +244,10 @@ struct BesoOpticsApp {
     runner_dir: String,
     presets_dir: PathBuf,
     diag_report: DiagnosticReport,
+    auto_update: bool,
     update_rx: Option<Receiver<UpdateStatus>>,
     update_status: Option<UpdateStatus>,
+    update_toast_dismissed: bool,
 
     busy: bool,
     worker_rx: Option<Receiver<WorkerDone>>,
@@ -278,7 +283,8 @@ impl BesoOpticsApp {
         let lib_dir = library_dir();
         let library_entries = load_library_entries(&lib_dir);
         let diag_report = run_diagnostics(Path::new(&runner), wsp_source_path.as_deref());
-        let update_rx = Some(spawn_update_check());
+        let auto_update = load_auto_update();
+        let update_rx = if auto_update { Some(spawn_update_check()) } else { None };
         zdr_loader::preload_real_optics();
 
         Self {
@@ -350,8 +356,10 @@ impl BesoOpticsApp {
             runner_dir: runner,
             presets_dir,
             diag_report,
+            auto_update,
             update_rx,
             update_status: None,
+            update_toast_dismissed: false,
             busy: false,
             worker_rx: None,
             toast: None,
@@ -1076,7 +1084,7 @@ impl BesoOpticsApp {
                         self.refresh_diagnostics();
                     }
 
-                    if let Some(UpdateStatus::UpdateAvailable { latest_tag, url }) = self.update_status.clone() {
+                    if let Some(UpdateStatus::UpdateAvailable { latest_tag, url, .. }) = self.update_status.clone() {
                         ui.add_space(6.0);
                         if primary_button(
                             ui,
@@ -2802,7 +2810,7 @@ impl BesoOpticsApp {
                 Some(UpdateStatus::UpToDate { latest_tag }) => {
                     (STATUS_OK, format!("Up to date ({latest_tag})"), None)
                 }
-                Some(UpdateStatus::UpdateAvailable { latest_tag, url }) => (
+                Some(UpdateStatus::UpdateAvailable { latest_tag, url, .. }) => (
                     tp.accent,
                     format!("New version available: {latest_tag}"),
                     Some(url.clone()),
@@ -2812,6 +2820,8 @@ impl BesoOpticsApp {
                     tp.text_tertiary,
                     if self.update_rx.is_some() {
                         "Checking GitHub Releases…".into()
+                    } else if !self.auto_update {
+                        "Auto-check on startup is off".into()
                     } else {
                         "Not checked yet".into()
                     },
@@ -2820,7 +2830,20 @@ impl BesoOpticsApp {
             };
             ui.label(RichText::new(status_txt).size(11.5).color(status_col));
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            if ios_switch_row(ui, "upd_auto_chk", "Auto-Check on Startup", None, &mut self.auto_update) {
+                save_auto_update(self.auto_update);
+                if self.auto_update {
+                    if self.update_rx.is_none() {
+                        self.update_status = None;
+                        self.update_rx = Some(spawn_update_check());
+                    }
+                } else if self.update_rx.is_some() {
+                    self.update_rx = None;
+                    self.update_status = None;
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
                 if secondary_button(
                     ui,
                     "btn_check_upd",
@@ -2829,6 +2852,7 @@ impl BesoOpticsApp {
                     Vec2::new(126.0, 26.0),
                 ) {
                     self.update_status = None;
+                    self.update_toast_dismissed = false;
                     self.update_rx = Some(spawn_update_check());
                 }
                 if let Some(url) = dl_url {
@@ -2837,6 +2861,9 @@ impl BesoOpticsApp {
                     }
                 } else if secondary_button(ui, "btn_open_rel", "GitHub Releases", true, Vec2::new(114.0, 26.0)) {
                     open_url_in_browser(REPO_RELEASES_URL);
+                }
+                if secondary_button(ui, "btn_report_bug", "Report a Bug", true, Vec2::new(104.0, 26.0)) {
+                    open_url_in_browser(REPO_ISSUES_URL);
                 }
             });
         });
@@ -2978,11 +3005,19 @@ impl eframe::App for BesoOpticsApp {
         if zdr_loader::preload_pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if let Some(rx) = &self.update_rx {
-            if let Ok(status) = rx.try_recv() {
+        match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(status)) => {
                 self.update_status = Some(status);
                 self.update_rx = None;
             }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.update_status = Some(UpdateStatus::OfflineOrError("Update check failed".into()));
+                self.update_rx = None;
+            }
+            Some(Err(TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            None => {}
         }
 
         if self.tab == ActiveTab::Sandbox && self.nav_page == NavPage::Designer && !ctx.wants_keyboard_input() {
@@ -3123,6 +3158,70 @@ impl eframe::App for BesoOpticsApp {
                 ctx.request_repaint();
             }
         }
+        self.draw_update_toast(ctx);
+    }
+}
+
+impl BesoOpticsApp {
+    fn draw_update_toast(&mut self, ctx: &egui::Context) {
+        if self.update_toast_dismissed {
+            return;
+        }
+        let Some(UpdateStatus::UpdateAvailable { latest_tag, url, notes }) = self.update_status.clone() else {
+            return;
+        };
+        let tp = pal();
+        let scr = ctx.screen_rect();
+        let toast_w = 316.0_f32.min((scr.width() - 48.0).max(220.0));
+        egui::Area::new(Id::new("besooptics_update_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -64.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(tp.bg_card)
+                    .stroke(Stroke::new(1.0_f32, tp.accent))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(toast_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                self.update_toast_dismissed = true;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("New Update Available · {latest_tag}"))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(tp.text_primary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let body = if notes.is_empty() {
+                            "A newer release is ready on GitHub.".to_string()
+                        } else {
+                            notes
+                        };
+                        egui::ScrollArea::vertical()
+                            .id_salt("upd_toast_notes")
+                            .max_height(84.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(body).size(11.0).color(tp.text_secondary));
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "btn_toast_dl_upd", "Download Update ↗", true, Vec2::new(140.0, 26.0)) {
+                                open_url_in_browser(&url);
+                            }
+                            if secondary_button(ui, "btn_toast_later", "Later", true, Vec2::new(68.0, 26.0)) {
+                                self.update_toast_dismissed = true;
+                            }
+                        });
+                    });
+            });
     }
 }
 
