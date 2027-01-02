@@ -27,6 +27,16 @@ pub enum Optic3dKind {
 }
 
 impl Optic3dKind {
+    pub const ALL: [Optic3dKind; 7] = [
+        Optic3dKind::StiffTipDot,
+        Optic3dKind::EoTechHolo,
+        Optic3dKind::PistolReflex,
+        Optic3dKind::RifleDot01,
+        Optic3dKind::Sniper8x,
+        Optic3dKind::Lpvo6x,
+        Optic3dKind::Acog4x,
+    ];
+
     /// `(aperture_half_w, aperture_half_h, z_lens, is_rect_lens, eyebox_tightness, is_magnified_scope)`
     pub fn optical_params(self) -> (f32, f32, f32, bool, f32, bool) {
         match self {

@@ -216,6 +216,24 @@ impl ViewportCache {
     }
 }
 
+/// Live camo wrap parameters passed to the GL mesh shader (shared `gl_viewport.rs` interface).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct CamoUniforms {
+    pub tex_id: egui::TextureId,
+    pub scale: [f32; 2],
+    pub rotation_rad: f32,
+    pub contrast: f32,
+}
+
+fn active_kind_screen_frac(kind: Optic3dKind, procedural_frac: f32) -> f32 {
+    if crate::zdr_loader::try_real_optic(kind).is_some() {
+        if kind.optical_params().5 { 0.74 } else { 0.46 }
+    } else {
+        procedural_frac
+    }
+}
+
 /// Compute square viewport side so the bottom environment switcher ALWAYS fits cleanly without clipping.
 fn compute_stage_side(ui: &egui::Ui) -> f32 {
     let max_h = (ui.available_height() - 40.0).max(240.0);
@@ -316,6 +334,7 @@ fn draw_optic_stage_common(
 ) {
     let side = compute_stage_side(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+    let eff_frac = active_kind_screen_frac(kind, screen_aperture_frac);
 
     let pill_w = if include_bc4 { 196.0 } else { 150.0 };
     let pill_bar_rect = Rect::from_min_max(
@@ -347,7 +366,7 @@ fn draw_optic_stage_common(
             // In 2D mode (or Shift/Right-drag in 3D mode), dragging moves a Custom PNG directly;
             // in 3D mode, normal left-drag orbits/tilts the 3D optic housing ±25°!
             if has_custom_png && (!toggles.mode_3d || shift_or_secondary) {
-                let aperture_px = side * screen_aperture_frac * cache.anim_zoom;
+                let aperture_px = side * eff_frac * cache.anim_zoom;
                 let ret_px = (aperture_px * ret_lens_frac).max(32.0);
                 let factor = 1.0 / ret_px;
                 png_tf.offset_x = (png_tf.offset_x + delta.x * factor).clamp(-0.5, 0.5);
@@ -403,6 +422,8 @@ fn draw_optic_stage_common(
         target_scale,
         corner_radius_px: 14.0 * ppp,
         muzzle_flash: cache.muzzle_flash,
+        aspect: 1.0,
+        camo: None,
     };
 
     let p = ui.painter_at(rect);
@@ -410,7 +431,7 @@ fn draw_optic_stage_common(
 
     // Crisp 1px ~35% opacity alignment Guides overlay
     if toggles.show_guides {
-        let aperture_px = side * screen_aperture_frac * cache.anim_zoom;
+        let aperture_px = side * eff_frac * cache.anim_zoom;
         let ret_px = (aperture_px * (if is_holo { ret_lens_frac } else { 0.94 })).max(24.0);
         draw_clean_guides(&p, rect.center(), aperture_px * 0.46, ret_px * 0.5);
     }

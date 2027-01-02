@@ -1,14 +1,16 @@
-//! Native OpenGL 3.3 (`eframe::egui_glow` + `glow`) 2× Supersampled 3D Optical Viewport Renderer.
+//! Native OpenGL 3.3 (`eframe::egui_glow` + `glow`) 3D Optical Viewport Renderer.
 //!
-//! Physical Depth & Optical Pipeline (rendered into a dedicated 1024×1024 RGBA8 + DEPTH24_STENCIL8 FBO):
-//! 1. **World Backdrop + 25m/50m Range Target** — perspective ray-casted in 3D space behind the optic.
-//! 2. **3D Procedural Optic Housing (`GL_DEPTH_TEST`)** — PBR-lite anodized aluminum/steel with dynamic
-//!    environment rim lighting (`Daylight`, `Sunset` warm pink/amber, `Night` cool blue, `Wall` neutral)
-//!    and real 3D inner barrel occlusion.
-//! 3. **Curved Glass Lens, Collimated Parallax Reticle & Off-Axis Eyebox Shadow** — depth-clipped to the
-//!    inner lens opening (zero square PNG bleed), true infinity-plane optical parallax as you orbit ±25°,
-//!    additive emissive reticle bloom, Fresnel curved-glass sheen, and shifting lunar scope shadow.
-//! 4. **Anti-Aliased Rounded Blit** — resolves the 2× supersampled FBO cleanly into `egui`'s viewport rect.
+//! Pipeline (rendered into a dedicated 1280×720 linear RGBA8 + DEPTH24_STENCIL8 FBO):
+//! 1. **Backdrop** — embedded 1280×720 indoor range plate (JPEG, ~45 KB) with camera-tied parallax for
+//!    `Range Bay`, plus procedural daylight / sunset / night environments and the B-27 range target.
+//! 2. **Real GTA VI Optic / Weapon Geometry (`GL_DEPTH_TEST`)** — decoded `.zft`/`.zdr` meshes loaded
+//!    from the operator's own game files, with the procedural `mesh3d.rs` mesh as automatic fallback.
+//!    Shaded by Cook-Torrance PBR (GGX specular, Schlick Fresnel, Smith geometry), an analytic studio
+//!    IBL (no HDRI files), ACES filmic tone mapping and a subtle vignette.
+//! 3. **Transparent Lens Pass** — depth-clipped lens glass with grazing-angle green/blue AR Fresnel
+//!    tint, optical-infinity parallax, the live reticle texture and a 5-tap additive glow around it.
+//! 4. **Blit** — sRGB gamma, studio vignette and optional rounded corners as the scene resolves into
+//!    `egui`'s framebuffer (full-bleed, or bounded by `corner_radius_px`).
 
 use std::sync::{Arc, Mutex};
 
@@ -17,9 +19,19 @@ use eframe::egui_glow;
 use eframe::glow::{self, HasContext as _};
 
 use crate::mesh3d::{generate_optic_3d, Optic3dKind, FLOATS_PER_VERT};
-use crate::viewport::Backdrop;
+use crate::viewport::{Backdrop, CamoUniforms};
+use crate::zdr_loader::{try_real_optic, MAT_ANODIZED, MAT_GUNMETAL, MAT_LENS, MAT_POLYMER, VERT_FLOATS};
 
-const FBO_SIZE: i32 = 960; // ~2x supersampled for ~440px UI stage
+const FBO_W: i32 = 1280;
+const FBO_H: i32 = 720;
+
+/// Embedded, compressed indoor shooting range backdrop (see `tools/gen_range_backdrop.py`).
+const RANGE_BACKDROP_JPG: &[u8] = include_bytes!("../assets/range_backdrop.jpg");
+
+/// Target overall length (world units) for a real optic mesh, chosen so the optic reads at the same
+/// apparent scale as the procedural housing while keeping the eye point outside the eyepiece.
+const REAL_HOLO_LENGTH: f32 = 0.56;
+const REAL_SCOPE_LENGTH: f32 = 1.55;
 
 #[derive(Clone, Copy)]
 pub struct GlSceneParams {
@@ -41,6 +53,10 @@ pub struct GlSceneParams {
     pub target_scale: f32,
     pub corner_radius_px: f32,
     pub muzzle_flash: f32,
+    /// Viewport width / height; drives the projection aspect so full-bleed canvases never stretch.
+    pub aspect: f32,
+    /// Optional live camo wrap (BesoSkins): sampled on paintable submeshes through their real UVs.
+    pub camo: Option<CamoUniforms>,
 }
 
 pub struct GlOpticRenderer {
@@ -50,7 +66,6 @@ pub struct GlOpticRenderer {
 struct GpuResources {
     fbo: glow::Framebuffer,
     color_tex: glow::Texture,
-    depth_rb: glow::Renderbuffer,
 
     bg_prog: glow::Program,
     mesh_prog: glow::Program,
@@ -60,14 +75,24 @@ struct GpuResources {
     empty_vao: glow::VertexArray,
 
     cached_kind: Option<Optic3dKind>,
+    cached_real: bool,
     housing_vao: glow::VertexArray,
     housing_vbo: glow::Buffer,
-    housing_vert_count: i32,
+    housing_ebo: glow::Buffer,
+    housing_idx_count: i32,
 
     lens_vao: glow::VertexArray,
     lens_vbo: glow::Buffer,
-    lens_vert_count: i32,
+    lens_ebo: glow::Buffer,
+    lens_idx_count: i32,
 
+    /// Lens aperture half-extents (world X/Y) of whatever mesh is currently uploaded.
+    lens_half: [f32; 2],
+    /// Optical-axis Z of the lens plane in world space.
+    lens_z: f32,
+
+    bg_tex: glow::Texture,
+    has_bg: bool,
     dummy_tex: glow::Texture,
 }
 
@@ -116,10 +141,21 @@ impl GlOpticRenderer {
             ensure_optic_uploaded(gl, res, params.kind);
 
             // Compute camera & projection matrices
-            let (ap_rx, ap_ry, z_lens, _, eyebox_tightness, is_scope) = params.kind.optical_params();
+            let (_, _, _, _, eyebox_tightness, is_scope) = params.kind.optical_params();
+            // Aperture extents and lens plane come from whichever mesh was uploaded
+            // (real game optic or procedural fallback).
+            let ap_rx = res.lens_half[0].max(0.02);
+            let ap_ry = res.lens_half[1].max(0.02);
+            let z_lens = res.lens_z;
             // Choose base camera distance + vertical FOV so at yaw=0, pitch=0, zoom=1.0,
-            // the lens aperture spans the exact calibrated viewport fraction (`0.44`..`0.86`).
-            let desired_screen_frac = if is_scope { 0.86 } else { (ap_rx * 2.0).clamp(0.36, 0.52) };
+            // the lens aperture spans the exact calibrated viewport fraction.
+            let desired_screen_frac = if res.cached_real {
+                if is_scope { 0.74 } else { 0.46 }
+            } else if is_scope {
+                0.86
+            } else {
+                (ap_rx * 2.0).clamp(0.36, 0.52)
+            };
             let fov_y = 32.0_f32.to_radians();
             let tan_half = (fov_y * 0.5).tan();
             let base_eye_to_lens = ap_ry.max(ap_rx) / (desired_screen_frac * 0.5 * tan_half);
@@ -144,7 +180,7 @@ impl GlOpticRenderer {
             let gun_aim = [params.gun_yaw_rad * 0.36, params.gun_pitch_rad * 0.36];
 
             let view = mat4_look_at(cam_pos, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-            let proj = mat4_perspective(fov_y, 1.0, 0.05, 80.0);
+            let proj = mat4_perspective(fov_y, params.aspect.max(0.1), 0.03, 80.0);
             let view_proj = mat4_mul(proj, view);
             let inv_view_proj = mat4_invert(view_proj).unwrap_or(MAT4_IDENTITY);
 
@@ -156,10 +192,10 @@ impl GlOpticRenderer {
             };
 
             // ================================================================
-            // Render 3D scene into 2x supersampled offscreen FBO
+            // Render 3D scene into the linear 1280x720 offscreen FBO
             // ================================================================
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(res.fbo));
-            gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
+            gl.viewport(0, 0, FBO_W, FBO_H);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::CULL_FACE);
             gl.depth_mask(true);
@@ -178,10 +214,15 @@ impl GlOpticRenderer {
             set_i32(gl, res.bg_prog, "u_env", env_code);
             set_i32(gl, res.bg_prog, "u_show_target", if params.show_target { 1 } else { 0 });
             set_f32(gl, res.bg_prog, "u_target_scale", params.target_scale);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(res.bg_tex));
+            set_i32(gl, res.bg_prog, "u_bg_tex", 1);
+            set_i32(gl, res.bg_prog, "u_has_bg", if res.has_bg { 1 } else { 0 });
+            set_f32(gl, res.bg_prog, "u_bg_par", 0.09);
             gl.bind_vertex_array(Some(res.empty_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-            // PASS 2: 3D Procedural Optic Housing (depth-tested PBR-lite anodized metal)
+            // PASS 2: 3D Optic / Weapon Geometry (depth-tested Cook-Torrance PBR + analytic studio IBL)
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LESS);
             gl.depth_mask(true);
@@ -190,8 +231,26 @@ impl GlOpticRenderer {
             set_vec3(gl, res.mesh_prog, "u_cam_pos", cam_pos);
             set_i32(gl, res.mesh_prog, "u_env", env_code);
             set_f32(gl, res.mesh_prog, "u_muzzle_flash", params.muzzle_flash.clamp(0.0, 1.0));
+            let camo_tex = params
+                .camo
+                .and_then(|c| painter.texture(c.tex_id))
+                .unwrap_or(res.dummy_tex);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(camo_tex));
+            set_i32(gl, res.mesh_prog, "u_camo_tex", 2);
+            if let Some(c) = params.camo {
+                set_i32(gl, res.mesh_prog, "u_has_camo", 1);
+                set_vec2(gl, res.mesh_prog, "u_camo_scale", c.scale);
+                set_f32(gl, res.mesh_prog, "u_camo_rot", c.rotation_rad);
+                set_f32(gl, res.mesh_prog, "u_camo_contrast", c.contrast);
+            } else {
+                set_i32(gl, res.mesh_prog, "u_has_camo", 0);
+                set_vec2(gl, res.mesh_prog, "u_camo_scale", [1.0, 1.0]);
+                set_f32(gl, res.mesh_prog, "u_camo_rot", 0.0);
+                set_f32(gl, res.mesh_prog, "u_camo_contrast", 1.0);
+            }
             gl.bind_vertex_array(Some(res.housing_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, res.housing_vert_count);
+            gl.draw_elements(glow::TRIANGLES, res.housing_idx_count, glow::UNSIGNED_INT, 0);
 
             // PASS 3: Inner Glass Lens, Collimated Parallax Reticle, Bloom & Eyebox Shadow
             // Depth-tested against the 3D housing (front objective ring & inner barrel clip off-axis rays naturally!)
@@ -217,6 +276,9 @@ impl GlOpticRenderer {
             set_i32(gl, res.lens_prog, "u_is_scope", if is_scope { 1 } else { 0 });
             set_f32(gl, res.lens_prog, "u_holo_gain", params.holo_brightness);
             set_f32(gl, res.lens_prog, "u_eyebox_k", eyebox_tightness);
+            set_vec2(gl, res.lens_prog, "u_lens_half", [ap_rx, ap_ry]);
+            let bloom_px = if is_scope { 0.010 } else { 0.022 };
+            set_vec2(gl, res.lens_prog, "u_bloom", [bloom_px, bloom_px]);
 
             // Collimated infinity angular half-width: at ADS (cam on +Z at base_eye_to_lens + z_lens),
             // a ray through the edge of the reticle (`r = ap_ry * reticle_lens_frac`) has tangent:
@@ -234,7 +296,7 @@ impl GlOpticRenderer {
             set_i32(gl, res.lens_prog, "u_ret_tex", 0);
 
             gl.bind_vertex_array(Some(res.lens_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, res.lens_vert_count);
+            gl.draw_elements(glow::TRIANGLES, res.lens_idx_count, glow::UNSIGNED_INT, 0);
 
             // ================================================================
             // PASS 4: Resolve supersampled FBO into egui's target framebuffer
@@ -300,8 +362,8 @@ unsafe fn init_gpu_resources(gl: &glow::Context) -> Result<GpuResources, String>
         glow::TEXTURE_2D,
         0,
         glow::RGBA8 as i32,
-        FBO_SIZE,
-        FBO_SIZE,
+        FBO_W,
+        FBO_H,
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
@@ -318,7 +380,7 @@ unsafe fn init_gpu_resources(gl: &glow::Context) -> Result<GpuResources, String>
 
     let depth_rb = gl.create_renderbuffer()?;
     gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rb));
-    gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, FBO_SIZE, FBO_SIZE);
+    gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, FBO_W, FBO_H);
 
     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
     gl.framebuffer_texture_2d(
@@ -350,6 +412,43 @@ unsafe fn init_gpu_resources(gl: &glow::Context) -> Result<GpuResources, String>
         glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 0])),
     );
 
+    // Embedded indoor shooting range plate: decoded once at GL init from the ~45 KB JPEG.
+    let bg_tex = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(bg_tex));
+    let mut has_bg = false;
+    if let Ok(img) = image::load_from_memory_with_format(RANGE_BACKDROP_JPG, image::ImageFormat::Jpeg) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w as i32,
+            h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&rgba)),
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        has_bg = true;
+    } else {
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            1,
+            1,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 255])),
+        );
+    }
+
     let bg_prog = compile_program(gl, FULLSCREEN_VERT, BG_FRAG)?;
     let mesh_prog = compile_program(gl, MESH_VERT, MESH_FRAG)?;
     let lens_prog = compile_program(gl, LENS_VERT, LENS_FRAG)?;
@@ -357,72 +456,220 @@ unsafe fn init_gpu_resources(gl: &glow::Context) -> Result<GpuResources, String>
 
     let empty_vao = gl.create_vertex_array()?;
 
+    // Both opaque geometry and lens glass share one 9-float (36 byte) indexed layout:
+    // `pos.xyz, normal.xyz, uv.xy, mat`.
+    let mesh_stride = (VERT_FLOATS * 4) as i32;
     let housing_vao = gl.create_vertex_array()?;
     let housing_vbo = gl.create_buffer()?;
+    let housing_ebo = gl.create_buffer()?;
     gl.bind_vertex_array(Some(housing_vao));
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(housing_vbo));
-    let stride = (FLOATS_PER_VERT * 4) as i32;
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(housing_ebo));
     gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, mesh_stride, 0);
     gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, mesh_stride, 12);
     gl.enable_vertex_attrib_array(2);
-    gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 24);
+    gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, mesh_stride, 24);
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, mesh_stride, 32);
 
     let lens_vao = gl.create_vertex_array()?;
     let lens_vbo = gl.create_buffer()?;
+    let lens_ebo = gl.create_buffer()?;
     gl.bind_vertex_array(Some(lens_vao));
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(lens_vbo));
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(lens_ebo));
     gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, mesh_stride, 0);
     gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, mesh_stride, 12);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, mesh_stride, 24);
+    gl.enable_vertex_attrib_array(3);
+    gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, mesh_stride, 32);
     gl.bind_vertex_array(None);
+    gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
     Ok(GpuResources {
         fbo,
         color_tex,
-        depth_rb,
         bg_prog,
         mesh_prog,
         lens_prog,
         blit_prog,
         empty_vao,
         cached_kind: None,
+        cached_real: false,
         housing_vao,
         housing_vbo,
-        housing_vert_count: 0,
+        housing_ebo,
+        housing_idx_count: 0,
         lens_vao,
         lens_vbo,
-        lens_vert_count: 0,
+        lens_ebo,
+        lens_idx_count: 0,
+        lens_half: [0.2, 0.2],
+        lens_z: 0.04,
+        bg_tex,
+        has_bg,
         dummy_tex,
     })
 }
 
+/// Shader-only material codes emitted by the procedural mesh generator after remapping.
+const MAT_FIBER: f32 = 4.0;
+const MAT_INNER: f32 = 5.0;
+
+fn map_procedural_mat(old: f32) -> f32 {
+    if old < 0.5 {
+        MAT_ANODIZED
+    } else if old < 1.5 {
+        MAT_INNER
+    } else if old < 2.5 {
+        MAT_POLYMER
+    } else if old < 3.5 {
+        MAT_GUNMETAL
+    } else {
+        MAT_FIBER
+    }
+}
+
+/// Rotates the Y-up asset frame into the renderer's optical-axis-Z frame and scales it:
+/// `(x, y, z) -> ((y - cy) * s, (z - cz) * s, (x - cx) * s)` around the lens centre `c`.
+fn real_to_world(p: [f32; 3], c: [f32; 3], s: f32) -> [f32; 3] {
+    [(p[1] - c[1]) * s, (p[2] - c[2]) * s, (p[0] - c[0]) * s]
+}
+
+unsafe fn upload_mesh(
+    gl: &glow::Context,
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    verts: &[f32],
+    indices: &[u32],
+) {
+    gl.bind_vertex_array(Some(vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    let vbytes: &[u8] = if verts.is_empty() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4)
+    };
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vbytes, glow::STATIC_DRAW);
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+    let ibytes: &[u8] = if indices.is_empty() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(indices.as_ptr() as *const u8, indices.len() * 4)
+    };
+    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, ibytes, glow::STATIC_DRAW);
+    gl.bind_vertex_array(None);
+}
+
 unsafe fn ensure_optic_uploaded(gl: &glow::Context, res: &mut GpuResources, kind: Optic3dKind) {
-    if res.cached_kind == Some(kind) {
+    // Magnified scopes use the high-segment calibrated circular scope mesh rather than the
+    // game's 8-sided world-model tube so the reticle aligns 1:1 with a clean circular lens.
+    let real = if kind.optical_params().5 {
+        None
+    } else {
+        try_real_optic(kind)
+    };
+    let is_real = real.is_some();
+    if res.cached_kind == Some(kind) && res.cached_real == is_real {
         return;
     }
-    let pair = generate_optic_3d(kind);
-    let h_bytes: &[u8] = std::slice::from_raw_parts(
-        pair.housing_verts.as_ptr() as *const u8,
-        pair.housing_verts.len() * 4,
-    );
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.housing_vbo));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, h_bytes, glow::STATIC_DRAW);
-    res.housing_vert_count = (pair.housing_verts.len() / FLOATS_PER_VERT) as i32;
 
-    let l_bytes: &[u8] = std::slice::from_raw_parts(
-        pair.lens_verts.as_ptr() as *const u8,
-        pair.lens_verts.len() * 4,
-    );
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.lens_vbo));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, l_bytes, glow::STATIC_DRAW);
-    res.lens_vert_count = (pair.lens_verts.len() / 5) as i32;
-    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+    let mut housing_verts: Vec<f32>;
+    let housing_indices: Vec<u32>;
+    let mut lens_verts: Vec<f32>;
+    let lens_indices: Vec<u32>;
+    let lens_half: [f32; 2];
+    let lens_z: f32;
 
-    let _ = res.depth_rb;
+    if let Some(mesh) = real {
+        let is_scope = kind.optical_params().5;
+        let target_len = if is_scope { REAL_SCOPE_LENGTH } else { REAL_HOLO_LENGTH };
+        let raw_len = (mesh.max[0] - mesh.min[0]).abs().max(1e-4);
+        let s = target_len / raw_len;
+        let c = mesh.lens_center();
+
+        housing_verts = Vec::with_capacity(mesh.verts.len() * VERT_FLOATS);
+        for v in &mesh.verts {
+            let p = real_to_world(v.pos, c, s);
+            let n = norm3([v.normal[1], v.normal[2], v.normal[0]]);
+            housing_verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], v.uv[0], v.uv[1], v.mat]);
+        }
+        housing_indices = mesh.indices.clone();
+
+        lens_verts = Vec::with_capacity(mesh.lens_verts.len() * VERT_FLOATS);
+        for v in &mesh.lens_verts {
+            let p = real_to_world(v.pos, c, s);
+            let n = norm3([v.normal[1], v.normal[2], v.normal[0]]);
+            lens_verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], v.uv[0], v.uv[1], MAT_LENS]);
+        }
+        lens_indices = mesh.lens_indices.clone();
+
+        let he = mesh.lens_half_extents();
+        lens_half = if he[0] > 1e-5 && he[1] > 1e-5 {
+            [he[0] * s, he[1] * s]
+        } else {
+            [
+                ((mesh.max[1] - mesh.min[1]) * 0.5 * s).max(0.05),
+                ((mesh.max[2] - mesh.min[2]) * 0.5 * s).max(0.05),
+            ]
+        };
+        lens_z = 0.0;
+    } else {
+        let pair = generate_optic_3d(kind);
+        let hv_count = pair.housing_verts.len() / FLOATS_PER_VERT;
+        housing_verts = Vec::with_capacity(hv_count * VERT_FLOATS);
+        for chunk in pair.housing_verts.chunks_exact(FLOATS_PER_VERT) {
+            let n = norm3([chunk[3], chunk[4], chunk[5]]);
+            housing_verts.extend_from_slice(&[
+                chunk[0],
+                chunk[1],
+                chunk[2],
+                n[0],
+                n[1],
+                n[2],
+                0.0,
+                0.0,
+                map_procedural_mat(chunk[6]),
+            ]);
+        }
+        housing_indices = (0..hv_count as u32).collect();
+
+        let lv_count = pair.lens_verts.len() / 5;
+        lens_verts = Vec::with_capacity(lv_count * VERT_FLOATS);
+        for chunk in pair.lens_verts.chunks_exact(5) {
+            lens_verts.extend_from_slice(&[
+                chunk[0],
+                chunk[1],
+                chunk[2],
+                0.0,
+                0.0,
+                1.0,
+                chunk[3],
+                chunk[4],
+                MAT_LENS,
+            ]);
+        }
+        lens_indices = (0..lv_count as u32).collect();
+
+        let (ap_rx, ap_ry, z_plane, _, _, _) = kind.optical_params();
+        lens_half = [ap_rx, ap_ry];
+        lens_z = z_plane;
+    }
+
+    upload_mesh(gl, res.housing_vao, res.housing_vbo, res.housing_ebo, &housing_verts, &housing_indices);
+    upload_mesh(gl, res.lens_vao, res.lens_vbo, res.lens_ebo, &lens_verts, &lens_indices);
+    res.housing_idx_count = housing_indices.len() as i32;
+    res.lens_idx_count = lens_indices.len() as i32;
+    res.lens_half = lens_half;
+    res.lens_z = lens_z;
     res.cached_kind = Some(kind);
+    res.cached_real = is_real;
 }
 
 unsafe fn compile_program(gl: &glow::Context, vert_src: &str, frag_src: &str) -> Result<glow::Program, String> {
@@ -619,6 +866,18 @@ uniform vec2 u_gun_aim;
 uniform int u_env;
 uniform int u_show_target;
 uniform float u_target_scale;
+uniform sampler2D u_bg_tex;
+uniform int u_has_bg;
+uniform float u_bg_par;
+
+vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
 
 float hash(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -700,10 +959,21 @@ void main() {
     vec2 ang = (ang_raw - u_center_ang) + u_center_ang * u_parallax_k + u_gun_aim;
     float grain = (hash(v_uv * 960.0) - 0.5) * 0.016;
 
+    // Embedded indoor range plate: linearized sRGB (already tone mapped offline) with subtle
+    // camera-tied parallax, bypassing the procedural branches and ACES below.
+    if (u_env == 0 && u_has_bg == 1) {
+        vec2 tuv = vec2(v_uv.x, 1.0 - v_uv.y);
+        tuv += vec2(-ang.x, ang.y) * u_bg_par;
+        tuv = clamp(tuv, vec2(0.002), vec2(0.998));
+        vec3 lin = pow(texture(u_bg_tex, tuv).rgb, vec3(2.2));
+        frag_col = vec4(lin, 1.0);
+        return;
+    }
+
     vec3 col;
     if (u_env == 0) {
         // ====================================================================
-        // 0: GTA VI Indoor Ammu-Nation Concrete Firing Range Bay
+        // 0 (fallback without embedded plate): GTA VI Indoor Concrete Range Bay
         // ====================================================================
         float ceil_line = 0.24;
         float floor_line = -0.25;
@@ -1058,25 +1328,28 @@ void main() {
         }
     }
 
-    float vig = clamp(1.03 - dot(v_uv - 0.5, v_uv - 0.5) * 0.55, 0.60, 1.0);
-    frag_col = vec4(col * vig, 1.0);
+    col = aces(col);
+    frag_col = vec4(col, 1.0);
 }
 "#;
 
 const MESH_VERT: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_norm;
-layout(location = 2) in float a_mat;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in float a_mat;
 
 uniform mat4 u_vp;
 
 out vec3 v_wpos;
 out vec3 v_wnorm;
+out vec2 v_uv;
 out float v_mat;
 
 void main() {
     v_wpos = a_pos;
     v_wnorm = normalize(a_norm);
+    v_uv = a_uv;
     v_mat = a_mat;
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }
@@ -1085,12 +1358,20 @@ void main() {
 const MESH_FRAG: &str = r#"#version 330 core
 in vec3 v_wpos;
 in vec3 v_wnorm;
+in vec2 v_uv;
 in float v_mat;
 out vec4 frag_col;
 
 uniform vec3 u_cam_pos;
 uniform int u_env;
 uniform float u_muzzle_flash;
+uniform sampler2D u_camo_tex;
+uniform int u_has_camo;
+uniform vec2 u_camo_scale;
+uniform float u_camo_rot;
+uniform float u_camo_contrast;
+
+const float PI = 3.14159265359;
 
 float hash3(vec3 p) {
     p = fract(p * vec3(443.8975, 397.2973, 491.1871));
@@ -1098,140 +1379,255 @@ float hash3(vec3 p) {
     return fract(p.x * p.y * p.z);
 }
 
-vec3 envReflect(vec3 R, int env) {
-    float h = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-    if (env == 1) {
-        return mix(vec3(0.35, 0.45, 0.54), vec3(0.58, 0.80, 1.0), h);
-    } else if (env == 2) {
-        return mix(vec3(0.18, 0.10, 0.24), mix(vec3(1.0, 0.46, 0.52), vec3(0.24, 0.14, 0.42), h), smoothstep(0.18, 0.82, h));
-    } else if (env == 3) {
-        vec3 neon = mix(vec3(0.12, 0.72, 0.96), vec3(0.95, 0.22, 0.56), smoothstep(-0.4, 0.4, R.x));
-        return mix(vec3(0.06, 0.08, 0.14), neon * 0.65, smoothstep(0.25, 0.75, h));
+vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Cook-Torrance BRDF: GGX specular, Schlick Fresnel, Smith geometry
+// ---------------------------------------------------------------------------
+float distributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float geometrySchlickGGX(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-6);
+}
+
+float geometrySmith(float NdotV, float NdotL, float roughness) {
+    return geometrySchlickGGX(NdotV, roughness) * geometrySchlickGGX(NdotL, roughness);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Karis' analytic split-sum environment BRDF approximation.
+vec2 envBRDFApprox(float roughness, float NdotV) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
+vec3 directLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, vec3 F0, float metallic, float roughness) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) {
+        return vec3(0.0);
     }
-    return mix(vec3(0.14, 0.15, 0.18), vec3(0.62, 0.64, 0.68), pow(h, 1.4));
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    float D = distributionGGX(NdotH, roughness);
+    float G = geometrySmith(NdotV, NdotL, roughness);
+    vec3 F = fresnelSchlick(VdotH, F0);
+    vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI + spec) * radiance * NdotL;
+}
+
+// ---------------------------------------------------------------------------
+// Analytic Studio IBL (no HDRI files): gradient dome + overhead softbox strip
+// + rear rim strip, tinted per backdrop environment.
+// ---------------------------------------------------------------------------
+vec3 studioEnv(vec3 d, float rough, int env) {
+    float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 sky;
+    vec3 ground;
+    vec3 key_col;
+    vec3 rim_col;
+    if (env == 1) {
+        sky = vec3(0.42, 0.58, 0.86);
+        ground = vec3(0.26, 0.24, 0.20);
+        key_col = vec3(3.4, 3.25, 3.0);
+        rim_col = vec3(1.2, 1.8, 2.6);
+    } else if (env == 2) {
+        sky = vec3(0.58, 0.26, 0.42);
+        ground = vec3(0.20, 0.11, 0.15);
+        key_col = vec3(3.8, 2.0, 1.25);
+        rim_col = vec3(2.6, 0.9, 1.3);
+    } else if (env == 3) {
+        sky = vec3(0.05, 0.08, 0.16);
+        ground = vec3(0.025, 0.03, 0.045);
+        key_col = vec3(0.9, 1.25, 2.0);
+        rim_col = vec3(0.7, 1.4, 2.8);
+    } else {
+        sky = vec3(0.30, 0.32, 0.37);
+        ground = vec3(0.14, 0.13, 0.12);
+        key_col = vec3(3.1, 3.15, 3.3);
+        rim_col = vec3(1.25, 1.5, 1.9);
+    }
+    vec3 col = mix(ground, sky, pow(h, 1.25));
+    float lobe = clamp(0.06 + rough * rough * 1.1, 0.06, 1.0);
+    vec3 sd_key = normalize(vec3(-0.38, 0.82, 0.42));
+    vec3 sd_rim = normalize(vec3(0.66, 0.34, -0.67));
+    float s_key = smoothstep(1.0 - lobe, 1.0, dot(d, sd_key));
+    float s_rim = smoothstep(1.0 - lobe, 1.0, dot(d, sd_rim));
+    float sharp = mix(1.25, 0.25, rough);
+    col += key_col * s_key * sharp + rim_col * s_rim * sharp * 0.75;
+    return col;
 }
 
 void main() {
     vec3 N = normalize(v_wnorm);
     vec3 V = normalize(u_cam_pos - v_wpos);
-    if (dot(N, V) < 0.0) {
+    float NdotV = dot(N, V);
+    if (NdotV < 0.001) {
         N = -N;
+        NdotV = max(dot(N, V), 0.001);
     }
+    NdotV = max(NdotV, 0.001);
 
-    // Glowing ACOG fiber-optic collector rod
-    if (v_mat > 3.5) {
-        float fres = pow(1.0 - max(dot(N, V), 0.0), 2.0);
-        vec3 fiber = mix(vec3(0.95, 0.14, 0.10), vec3(1.0, 0.55, 0.22), fres);
-        frag_col = vec4(fiber, 1.0);
+    // Glowing ACOG fiber-optic collector rod (procedural mat 4; emitted pre-tonemap)
+    if (v_mat > 3.5 && v_mat < 4.5) {
+        float fres = pow(1.0 - NdotV, 2.0);
+        vec3 fiber = mix(vec3(1.15, 0.06, 0.03), vec3(1.6, 0.62, 0.18), fres);
+        frag_col = vec4(aces(fiber), 1.0);
         return;
     }
 
-    // 3D bead-blasted anodized aluminum micro-grain normal perturbation (mat 0.0 & 3.0)
     float grain_hi = hash3(floor(v_wpos * 240.0)) - 0.5;
     float grain_mid = sin(v_wpos.x * 190.0 + v_wpos.y * 165.0) * cos(v_wpos.z * 210.0) * 0.5;
-    if (v_mat < 0.5 || v_mat > 2.5) {
-        vec3 micro = vec3(grain_hi, grain_mid, -grain_hi) * (v_mat > 2.5 ? 0.055 : 0.042);
-        N = normalize(N + micro);
-    }
 
-    // Procedural machined knurling on tactical turrets (mat 2.0) and anti-glare threads inside barrel (mat 1.0)
-    if (v_mat > 1.5 && v_mat < 2.5) {
+    // Per-submesh PBR material table.
+    // 0.0 anodized/paintable body, 1.0 gunmetal steel, 2.0 polymer/knurled,
+    // 3.0 lens (handled in the transparent pass), 5.0 matte inner baffle.
+    vec3 albedo;
+    float metallic;
+    float roughness;
+    if (v_mat < 0.5) {
+        albedo = vec3(0.082, 0.090, 0.112) + grain_hi * 0.008;
+        metallic = 0.82;
+        roughness = clamp(0.40 + grain_hi * 0.05, 0.05, 1.0);
+        N = normalize(N + vec3(grain_hi, grain_mid, -grain_hi) * 0.04);
+        if (u_has_camo == 1) {
+            // Live camo wrap sampled through the mesh's real UV0 (BesoSkins).
+            vec2 uv = v_uv - 0.5;
+            float c = cos(u_camo_rot);
+            float s = sin(u_camo_rot);
+            uv = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y) * u_camo_scale + 0.5;
+            vec3 camo = pow(texture(u_camo_tex, uv).rgb, vec3(2.2));
+            camo = clamp((camo - 0.5) * u_camo_contrast + 0.5, 0.0, 1.0);
+            albedo = camo;
+            metallic = 0.16;
+            roughness = 0.50;
+        }
+    } else if (v_mat < 1.5) {
+        albedo = vec3(0.30, 0.32, 0.35) + grain_hi * 0.02;
+        metallic = 1.0;
+        roughness = 0.30;
+        N = normalize(N + vec3(grain_hi, 0.0, -grain_hi) * 0.035);
+    } else if (v_mat < 2.5) {
+        albedo = vec3(0.040, 0.043, 0.050) + grain_hi * 0.006;
+        metallic = 0.0;
+        roughness = 0.62;
+        // Machined knurling on procedural turret dials / textured polymer grip.
         float ang = atan(v_wpos.z, v_wpos.x) * 42.0 + atan(v_wpos.y, v_wpos.z) * 24.0;
-        N = normalize(N + vec3(cos(ang), 0.0, sin(ang)) * 0.16);
-    } else if (v_mat > 0.5 && v_mat < 1.5) {
-        // Ultra-matte baffled scope interior
-        float baffle = sin(v_wpos.z * 260.0) * 0.08;
+        N = normalize(N + vec3(cos(ang), 0.0, sin(ang)) * 0.12);
+    } else if (v_mat < 3.5) {
+        albedo = vec3(0.02, 0.02, 0.03);
+        metallic = 0.0;
+        roughness = 0.12;
+    } else {
+        albedo = vec3(0.018, 0.019, 0.024);
+        metallic = 0.0;
+        roughness = 0.92;
+        float baffle = sin(v_wpos.z * 260.0) * 0.07;
         N = normalize(N + vec3(0.0, 0.0, baffle));
     }
+    N = normalize(N);
+    NdotV = max(dot(N, V), 0.001);
 
-    // Base albedo & roughness per material (with subtle bead-blast variation)
-    vec3 albedo = vec3(0.095, 0.102, 0.122) + grain_hi * 0.008; // Matte anodized housing
-    float spec_str = 0.30;
-    float shininess = 28.0;
-    float refl_str = 0.16;
-    if (v_mat > 0.5 && v_mat < 1.5) {
-        albedo = vec3(0.030, 0.032, 0.040); // Inner anti-reflection tube
-        spec_str = 0.05;
-        shininess = 10.0;
-        refl_str = 0.02;
-    } else if (v_mat > 1.5 && v_mat < 2.5) {
-        albedo = vec3(0.118, 0.126, 0.150); // Knurled turrets
-        spec_str = 0.38;
-        shininess = 36.0;
-        refl_str = 0.20;
-    } else if (v_mat > 2.5) {
-        albedo = vec3(0.070, 0.075, 0.090) + grain_hi * 0.006; // Parkerized steel rail & mounts
-        spec_str = 0.24;
-        shininess = 22.0;
-        refl_str = 0.12;
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+    // Environment-matched direct key + rim radiance.
+    vec3 key_col;
+    vec3 rim_col;
+    float key_i;
+    float rim_i;
+    if (u_env == 1) {
+        key_col = vec3(1.05, 1.02, 0.96);
+        rim_col = vec3(0.55, 0.74, 0.98);
+        key_i = 3.1;
+        rim_i = 1.35;
+    } else if (u_env == 2) {
+        key_col = vec3(1.08, 0.72, 0.54);
+        rim_col = vec3(1.0, 0.44, 0.58);
+        key_i = 3.0;
+        rim_i = 1.5;
+    } else if (u_env == 3) {
+        key_col = vec3(0.48, 0.60, 0.85);
+        rim_col = vec3(0.28, 0.54, 1.0);
+        key_i = 2.2;
+        rim_i = 1.6;
+    } else {
+        key_col = vec3(0.95, 0.96, 1.0);
+        rim_col = vec3(0.42, 0.52, 0.68);
+        key_i = 3.0;
+        rim_i = 1.3;
     }
 
-    // Procedural cavity AO darkening in lower mount crevices & rail slots
-    float cavity_ao = mix(0.76, 1.0, smoothstep(-0.55, 0.15, v_wpos.y + N.y * 0.22));
-
-    // Environment-matched key light, hemisphere ambient, and directional Fresnel rim light
     vec3 L_key = normalize(vec3(-0.45, 0.72, 0.52));
     vec3 L_rim = normalize(vec3(0.65, 0.38, -0.65));
-    vec3 key_col = vec3(0.95, 0.96, 1.0);
-    vec3 sky_amb = vec3(0.18, 0.20, 0.25);
-    vec3 rim_col = vec3(0.42, 0.52, 0.68);
+    vec3 Lo = directLight(N, V, L_key, key_col * key_i, albedo, F0, metallic, roughness)
+            + directLight(N, V, L_rim, rim_col * rim_i, albedo, F0, metallic, roughness);
 
-    if (u_env == 1) {
-        // Daylight
-        key_col = vec3(1.05, 1.02, 0.96);
-        sky_amb = vec3(0.22, 0.27, 0.36);
-        rim_col = vec3(0.55, 0.74, 0.98);
-    } else if (u_env == 2) {
-        // Vice Sunset (warm pink / sunset amber rim)
-        key_col = vec3(1.08, 0.72, 0.54);
-        sky_amb = vec3(0.22, 0.14, 0.24);
-        rim_col = vec3(1.0, 0.44, 0.58);
-    } else if (u_env == 3) {
-        // Night (cool steel-blue rim)
-        key_col = vec3(0.48, 0.60, 0.85);
-        sky_amb = vec3(0.08, 0.11, 0.18);
-        rim_col = vec3(0.28, 0.54, 1.0);
-    }
-
-    float ndl = max(dot(N, L_key), 0.0);
-    vec3 H = normalize(L_key + V);
-    float spec = pow(max(dot(N, H), 0.0), shininess) * spec_str;
-
-    float hemi = N.y * 0.5 + 0.5;
-    vec3 amb = mix(vec3(0.05, 0.055, 0.07), sky_amb, hemi);
-
-    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    float rim_dir = max(dot(N, L_rim), 0.0) * 0.65 + 0.35;
-    vec3 rim = rim_col * fres * rim_dir * (v_mat > 0.5 && v_mat < 1.5 ? 0.08 : 0.42);
-
-    // Environment-matched Fresnel metallic bevel reflection
+    // Analytic studio IBL: diffuse irradiance + specular prefilter with split-sum BRDF.
     vec3 R = reflect(-V, N);
-    vec3 env_spec = envReflect(R, u_env) * (0.04 + fres * 0.32) * refl_str;
+    vec3 F_env = fresnelSchlickRoughness(NdotV, F0, roughness);
+    vec2 ab = envBRDFApprox(roughness, NdotV);
+    vec3 irradiance = studioEnv(N, 0.95, u_env);
+    vec3 prefiltered = studioEnv(R, roughness, u_env);
+    vec3 kD_env = (vec3(1.0) - F_env) * (1.0 - metallic);
+    vec3 ambient = kD_env * albedo * irradiance * 0.55 + prefiltered * (F_env * ab.x + ab.y);
+    ambient *= 0.85;
 
-    // Warm orange-gold muzzle flash illumination during Test Shot recoil kick
+    // Warm orange-gold muzzle flash during Test Shot recoil kick.
+    float fres = pow(1.0 - NdotV, 3.0);
     vec3 flash_light = vec3(0.0);
     if (u_muzzle_flash > 0.005) {
         float fwd = clamp(max(-N.z, 0.0) * 0.72 + max(N.y * 0.35, 0.0) + fres * 0.55, 0.0, 1.3);
-        flash_light = vec3(1.0, 0.56, 0.16) * (u_muzzle_flash * fwd * (v_mat > 0.5 && v_mat < 1.5 ? 0.18 : 0.62));
+        float att = (v_mat > 4.5) ? 0.15 : 0.62;
+        flash_light = vec3(1.0, 0.56, 0.16) * (u_muzzle_flash * fwd * att);
     }
 
-    vec3 color = (albedo * (amb + key_col * ndl * 0.85) + key_col * spec * 0.22 + rim + env_spec) * cavity_ao + flash_light;
-    frag_col = vec4(color, 1.0);
+    // Cavity AO in lower mount crevices & rail slots.
+    float cavity_ao = mix(0.80, 1.0, smoothstep(-0.55, 0.15, v_wpos.y + N.y * 0.22));
+    vec3 color = (ambient + Lo) * cavity_ao + flash_light;
+    frag_col = vec4(aces(color), 1.0);
 }
 "#;
 
 const LENS_VERT: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec2 a_luv;
 
 uniform mat4 u_vp;
+uniform vec2 u_lens_half;
 
 out vec3 v_wpos;
 out vec2 v_luv;
 
 void main() {
     v_wpos = a_pos;
-    v_luv = a_luv;
+    // Normalized aperture coordinates in [-1, 1]: the lens mesh (procedural or real) is
+    // uploaded centred on the optical axis (0, 0, lens_z).
+    v_luv = a_pos.xy / max(u_lens_half, vec2(1e-4));
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }
 "#;
@@ -1251,6 +1647,7 @@ uniform int u_is_scope;
 uniform float u_holo_gain;
 uniform float u_eyebox_k;
 uniform float u_ret_tan;
+uniform vec2 u_bloom;
 uniform sampler2D u_ret_tex;
 
 float hash(vec2 p) {
@@ -1258,13 +1655,14 @@ float hash(vec2 p) {
 }
 
 void main() {
-    // 1. Calibrated Collimated Optical Parallax:
-    // At 0°/0° ADS, eye, lens center, reticle, and target align dead-center.
-    // As you orbit/tilt the camera, the reticle stays locked to the target and drifts subtly across
-    // the glass (damped by `u_parallax_k`) before clipping naturally at the inner housing bezel.
+    // 1. Optical-Infinity Parallax:
+    // At 0°/0° ADS, eye, lens center, reticle, and target align dead-center. Orbiting the camera
+    // changes the view tangent `ray.xy / -ray.z`; the reticle UV shifts by that tangent times
+    // its virtual infinity depth scale (`1 / u_ret_tan`), while the target backdrop shifts by the
+    // damped factor, so the reticle stays locked to the target across grazing viewing angles.
     vec3 ray = normalize(v_wpos - u_cam_pos);
-    vec2 ang_raw = ray.xy / max(-ray.z, 0.1);
-    vec2 ang_xy = (ang_raw - u_center_ang) + u_center_ang * u_parallax_k;
+    vec2 view_tangent = ray.xy / max(-ray.z, 0.1);
+    vec2 ang_xy = (view_tangent - u_center_ang) + u_center_ang * u_parallax_k;
     vec2 ret_uv = vec2(0.5 + ang_xy.x / (2.0 * u_ret_tan), 0.5 - ang_xy.y / (2.0 * u_ret_tan));
 
     // Physical optical light-transport accumulator (premultiplied: `final = emit + bg * trans`)
@@ -1280,8 +1678,15 @@ void main() {
     }
 
     // 3. Focal-Plane Projected Reticle / Custom PNG (strictly inside [0..1], zero square border bleed!)
+    // with a 5-tap additive glow (center + 4 cardinal taps) around the live reticle texture.
     if (ret_uv.x > 0.002 && ret_uv.x < 0.998 && ret_uv.y > 0.002 && ret_uv.y < 0.998) {
         vec4 rtex = texture(u_ret_tex, ret_uv);
+        vec4 t0 = texture(u_ret_tex, clamp(ret_uv + vec2(u_bloom.x, 0.0), 0.001, 0.999));
+        vec4 t1 = texture(u_ret_tex, clamp(ret_uv - vec2(u_bloom.x, 0.0), 0.001, 0.999));
+        vec4 t2 = texture(u_ret_tex, clamp(ret_uv + vec2(0.0, u_bloom.y), 0.001, 0.999));
+        vec4 t3 = texture(u_ret_tex, clamp(ret_uv - vec2(0.0, u_bloom.y), 0.001, 0.999));
+        vec3 glow_rgb = (t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a) * 0.25;
+        float glow_a = (t0.a + t1.a + t2.a + t3.a) * 0.25;
         if (u_is_holo == 1) {
             // Beam-splitter holographic / LED projection:
             // - Outer bloom halo adds pure emissive light (zero dark alpha border on PNGs or rings!)
@@ -1291,8 +1696,9 @@ void main() {
             float core_occ = pow(ra, 1.75) * 0.68;
             trans *= (1.0 - core_occ);
             emit = emit * (1.0 - core_occ) + rtex.rgb * (ra * (0.94 + 0.16 * u_holo_gain) * env_boost);
+            emit += glow_rgb * glow_a * (0.36 + 0.16 * u_holo_gain) * env_boost;
         } else {
-            // 3D Sniper & Magnified Scope: crisp etched stadia + subtle bloom on lit reticle center
+            // 3D Sniper & Magnified Scope: crisp etched stadia + subtle additive bloom halo
             float ra = clamp(rtex.a, 0.0, 1.0);
             trans *= (1.0 - ra);
             emit = emit * (1.0 - ra) + rtex.rgb * ra;
@@ -1300,23 +1706,28 @@ void main() {
             if (lum > 0.28 && ra > 0.15) {
                 float env_glow = (u_env == 3) ? 0.30 : 0.16;
                 emit += rtex.rgb * (ra * env_glow);
+                emit += glow_rgb * glow_a * 0.55;
             }
         }
     }
 
-    // 4. Curved Meniscus Glass Normal & Environment-Matched Fresnel AR Sheen
+    // 4. Curved Meniscus Glass Normal & Grazing-Angle Green/Blue AR Fresnel Coating
     vec3 N_glass = normalize(vec3(v_luv * 0.46, 1.0));
     vec3 V = -ray;
     float fres = pow(1.0 - max(dot(N_glass, V), 0.0), 3.0);
     float sheen_arc = pow(max(0.0, 1.0 - abs(v_luv.x * 0.72 + v_luv.y * 0.68 - 0.18) * 3.4), 2.2);
 
-    vec3 ar_tint = vec3(0.10, 0.38, 0.52); // Cyan-emerald multi-coating
+    // Anti-reflection multi-coating: emerald green near the center blending to cobalt blue at
+    // grazing angles where the Fresnel reflection peaks.
+    vec3 ar_green = vec3(0.10, 0.62, 0.34);
+    vec3 ar_blue = vec3(0.12, 0.40, 0.90);
+    vec3 ar_tint = mix(ar_green, ar_blue, clamp(fres * 1.4 + sheen_arc * 0.6 + 0.30, 0.0, 1.0));
     if (u_env == 2) {
-        ar_tint = mix(ar_tint, vec3(0.92, 0.42, 0.52), 0.58); // Warm Vice Sunset reflection
+        ar_tint = mix(ar_tint, vec3(0.92, 0.42, 0.52), 0.45); // Warm Vice Sunset reflection
     } else if (u_env == 1) {
-        ar_tint = vec3(0.24, 0.54, 0.78);
+        ar_tint = mix(ar_tint, vec3(0.20, 0.52, 0.86), 0.35);
     }
-    emit += ar_tint * (0.022 + fres * 0.17 + sheen_arc * 0.055);
+    emit += ar_tint * (0.020 + fres * 0.22 + sheen_arc * 0.06);
 
     // 5. Realistic Off-Axis Eyebox Scope Shadow (Lunar Exit-Pupil Vignette!)
     // Shifts opposite to camera off-axis angle and naturally occludes both world and reticle
@@ -1343,12 +1754,21 @@ uniform vec2 u_size_px;
 uniform float u_radius_px;
 
 void main() {
-    vec2 px = v_uv * u_size_px;
-    vec2 half_sz = u_size_px * 0.5;
-    vec2 q = abs(px - half_sz) - (half_sz - vec2(u_radius_px));
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius_px;
-    float alpha = clamp(0.5 - d, 0.0, 1.0);
-    vec3 col = texture(u_fbo_tex, v_uv).rgb;
+    // Signed distance to the rounded rect; radius <= 0.01 keeps the quad fully opaque
+    // (full-bleed canvas behind the floating glass UI).
+    float alpha = 1.0;
+    if (u_radius_px > 0.01) {
+        vec2 px = v_uv * u_size_px;
+        vec2 half_sz = u_size_px * 0.5;
+        vec2 q = abs(px - half_sz) - (half_sz - vec2(u_radius_px));
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius_px;
+        alpha = clamp(0.5 - d, 0.0, 1.0);
+    }
+    // Linear scene (already ACES tone mapped) -> sRGB gamma + subtle studio vignette.
+    vec3 lin = clamp(texture(u_fbo_tex, v_uv).rgb, 0.0, 1.0);
+    vec3 col = pow(lin, vec3(1.0 / 2.2));
+    vec2 vq = v_uv - 0.5;
+    col *= clamp(1.0 - dot(vq, vq) * 0.42, 0.62, 1.0);
     frag_col = vec4(col, alpha);
 }
 "#;

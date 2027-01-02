@@ -11,11 +11,13 @@ mod library;
 mod logo;
 mod mesh3d;
 mod reticle;
+mod rpf9;
 mod sandbox;
 mod theme;
 mod updater;
 mod viewport;
 mod widgets;
+mod zdr_loader;
 #[cfg(windows)]
 mod win_dialogs;
 
@@ -277,6 +279,7 @@ impl BesoOpticsApp {
         let library_entries = load_library_entries(&lib_dir);
         let diag_report = run_diagnostics(Path::new(&runner), wsp_source_path.as_deref());
         let update_rx = Some(spawn_update_check());
+        zdr_loader::preload_real_optics();
 
         Self {
             logo_tex,
@@ -2972,6 +2975,9 @@ impl BesoOpticsApp {
 
 impl eframe::App for BesoOpticsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if zdr_loader::preload_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if let Some(rx) = &self.update_rx {
             if let Ok(status) = rx.try_recv() {
                 self.update_status = Some(status);
